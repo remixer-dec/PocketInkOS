@@ -88,6 +88,7 @@ if [[ "$TTS_APPS" != "0" ]]; then
   append_inflect_nonnegative_int_define INFLECT_GRIFFIN_LIM_ITERS 8 INFLECT_GL_ITERS
   append_inflect_define INFLECT_PROFILE_ACOUSTIC_OPS 0 INFLECT_ACOUSTIC_PROFILE
   append_inflect_define INFLECT_PROFILE_VOCODER_OPS 0 INFLECT_VOCODER_PROFILE
+  append_inflect_define INFLECT_PROFILE_VOCODER_DETAIL 0 INFLECT_VOCODER_DETAIL
   append_inflect_define INFLECT_ACOUSTIC_SKIP_POSTNET 0 INFLECT_SKIP_POSTNET
   printf '[container-compile] TTS enabled: low_memory=1 esp_dsp_contig=%s esp_dsp_strided=%s resblock_im2col=%s backend=%s griffin_lim_iters=%s\n' \
     "$INFLECT_DSP_CONTIG" \
@@ -258,12 +259,24 @@ if [[ "$TTS_APPS" != "0" ]]; then
     "$ROOT/src/tts/ggml_backend_registry_esp32.cpp" \
     "$ROOT/src/tts/inflect_tts_wrapper.cpp" \
     "$ROOT/src/tts/tts_ggml_psram_buffer.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/atom_model.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/atom_frontend.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/atom_synthesizer.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/atom_dsp.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/atom_dsp_fast.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/atom_dsp_kernels.c" \
     "$ROOT/src/tts/InflectNanoTTS/src/synthesizer.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/griffin_lim_vocoder.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/model_loader.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/acoustic_model.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/vocoder_model.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/text_frontend.cpp")
+    "$ROOT/src/tts/InflectNanoTTS/src/text_frontend.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/v2_symbols.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/v2_frontend.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/v2_model.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/sano_frontend.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/sano_piper_model.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/sano_piper_decoder.cpp")
 fi
 
 if [[ "$EXTENDED" != "0" ]]; then
@@ -278,3 +291,23 @@ done
 
 cp "$ROOT/src/src.ino" "$BUILD_DIR/src_ino.cpp"
 g++ "${COMMON[@]}" "$BUILD_DIR/src_ino.cpp"
+
+# Native numerical/memory regression checks; firmware syntax checks above still
+# use the same container stubs and never require installing the Arduino IDE.
+if [[ "${INFLECT_SANO_TESTS:-0}" == "1" ]]; then
+  SANO_ROOT="$ROOT/src/tts/InflectNanoTTS"
+  BUILD_DIR="$BUILD_DIR/sano-tests" INFLECT_LOW_MEMORY=1 \
+    bash "$SANO_ROOT/tools/build.sh"
+  "$BUILD_DIR/sano-tests/test-sano-pipeline"
+  g++ -std=c++17 -O2 -I"$SANO_ROOT/src" \
+    "$SANO_ROOT/tests/test_sano_frontend.cpp" "$SANO_ROOT/src/sano_frontend.cpp" \
+    "$SANO_ROOT/src/v2_frontend.cpp" "$SANO_ROOT/src/v2_symbols.cpp" \
+    -o "$BUILD_DIR/sano-tests/test-sano-frontend"
+  "$BUILD_DIR/sano-tests/test-sano-frontend"
+  g++ -std=c++17 -O2 -I"$SANO_ROOT/src" \
+    "$SANO_ROOT/tests/test_sano_rounding.cpp" -o "$BUILD_DIR/sano-tests/test-sano-rounding"
+  "$BUILD_DIR/sano-tests/test-sano-rounding"
+  g++ -std=c++17 -O2 -I"$SANO_ROOT/src" \
+    "$SANO_ROOT/tests/test_vocoder_quant_math.cpp" -o "$BUILD_DIR/sano-tests/test-vocoder-quant-math"
+  "$BUILD_DIR/sano-tests/test-vocoder-quant-math"
+fi

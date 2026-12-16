@@ -63,6 +63,11 @@ trap cleanup EXIT
 
 log "Generating compile wrappers for nested source files"
 rm -f "$ALL_MODULES_CPP"
+# The source list can change between builds, including a source changing
+# between .c and .cpp. Remove all numbered wrappers before reassigning module
+# numbers so stale wrappers cannot make Arduino compile an implementation
+# twice.
+rm -f "$SKETCH_DIR"/${AUTOGEN_PREFIX}*.cpp "$SKETCH_DIR"/${AUTOGEN_PREFIX}*.c
 index=0
 write_if_changed() {
   local path="$1"
@@ -118,12 +123,24 @@ if [[ "$TTS_APPS" != "0" ]]; then
     "tts/ggml_backend_registry_esp32.cpp"
     "tts/inflect_tts_wrapper.cpp"
     "tts/tts_ggml_psram_buffer.cpp"
+    "tts/InflectNanoTTS/src/atom_model.cpp"
+    "tts/InflectNanoTTS/src/atom_frontend.cpp"
+    "tts/InflectNanoTTS/src/atom_synthesizer.cpp"
+    "tts/InflectNanoTTS/src/atom_dsp.cpp"
+    "tts/InflectNanoTTS/src/atom_dsp_fast.cpp"
+    "tts/InflectNanoTTS/src/atom_dsp_kernels.c"
     "tts/InflectNanoTTS/src/synthesizer.cpp"
     "tts/InflectNanoTTS/src/griffin_lim_vocoder.cpp"
     "tts/InflectNanoTTS/src/model_loader.cpp"
     "tts/InflectNanoTTS/src/acoustic_model.cpp"
     "tts/InflectNanoTTS/src/vocoder_model.cpp"
     "tts/InflectNanoTTS/src/text_frontend.cpp"
+    "tts/InflectNanoTTS/src/v2_symbols.cpp"
+    "tts/InflectNanoTTS/src/v2_frontend.cpp"
+    "tts/InflectNanoTTS/src/v2_model.cpp"
+    "tts/InflectNanoTTS/src/sano_frontend.cpp"
+    "tts/InflectNanoTTS/src/sano_piper_model.cpp"
+    "tts/InflectNanoTTS/src/sano_piper_decoder.cpp"
     "tts/InflectNanoTTS/ggml/src/ggml.c"
     "tts/InflectNanoTTS/ggml/src/ggml.cpp"
     "tts/InflectNanoTTS/ggml/src/ggml-alloc.c"
@@ -147,15 +164,6 @@ if [[ "$TTS_APPS" != "0" ]]; then
     emit_wrapper "$SKETCH_DIR/$rel_path"
   done
 fi
-for stale in "$SKETCH_DIR"/${AUTOGEN_PREFIX}*.cpp "$SKETCH_DIR"/${AUTOGEN_PREFIX}*.c; do
-  [[ -e "$stale" ]] || continue
-  base="${stale##*/${AUTOGEN_PREFIX}}"
-  num="${base%%.*}"
-  if [[ "$num" =~ ^[0-9]+$ && "$num" -ge "$index" ]]; then
-    rm -f "$stale"
-  fi
-done
-
 COMPILE_ARGS=(arduino-cli compile --fqbn "$FQBN" --build-path "$BUILD_DIR")
 INFLECT_FLAGS=""
 append_inflect_flag() {
@@ -219,6 +227,7 @@ if [[ "$TTS_APPS" != "0" ]]; then
   append_inflect_nonnegative_int_flag INFLECT_GRIFFIN_LIM_ITERS 8 INFLECT_GL_ITERS
   append_inflect_flag INFLECT_PROFILE_ACOUSTIC_OPS 0 INFLECT_ACOUSTIC_PROFILE
   append_inflect_flag INFLECT_PROFILE_VOCODER_OPS 0 INFLECT_VOCODER_PROFILE
+  append_inflect_flag INFLECT_PROFILE_VOCODER_DETAIL 0 INFLECT_VOCODER_DETAIL
   append_inflect_flag INFLECT_ACOUSTIC_SKIP_POSTNET 0 INFLECT_SKIP_POSTNET
   log "TTS enabled: low_memory=1 esp_dsp_contig=$INFLECT_DSP_CONTIG esp_dsp_strided=$INFLECT_DSP_STRIDED resblock_im2col=$INFLECT_RESBLOCK_IM2COL backend=$INFLECT_BACKEND griffin_lim_iters=$INFLECT_GL_ITERS profile_acoustic=$INFLECT_ACOUSTIC_PROFILE profile_vocoder=$INFLECT_VOCODER_PROFILE acoustic_skip_postnet=$INFLECT_SKIP_POSTNET"
 else

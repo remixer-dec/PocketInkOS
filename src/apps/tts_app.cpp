@@ -36,6 +36,20 @@ const int8_t kPlaybackButtonId = 2;
 const int8_t kBackendButtonId = 3;
 const int8_t kParameterButtonId = 4;
 const int8_t kModelButtonId = 5;
+
+// Tapping the text box cycles these, so models can be compared without typing.
+// Each covers a different frontend case and stays under MAX_TEXT_LENGTH.
+const char *const kSamplePhrases[] = {
+    "Hello world.",
+    "The quick brown fox jumps over the lazy dog.",
+    "Could you bring the smaller suitcase downstairs?",
+    "First, close the window; second, turn off the lamp; finally, lock the door.",
+    "I can't believe it's already 3:30, and we haven't eaten yet!",
+    "The package weighs 12.6 kilograms and arrived on July 21st.",
+    "Dr. Smith moved to the U.S. in 2019. She still misses London.",
+    "Wait... did you hear that? It sounds like rain on the roof.",
+};
+const uint8_t kSamplePhraseCount = sizeof(kSamplePhrases) / sizeof(kSamplePhrases[0]);
 const uint32_t kTaskStackBytes = 16384;
 const UBaseType_t kTaskPriority = 1;
 const BaseType_t kTaskCore = 1;
@@ -96,7 +110,7 @@ void drawWrappedPreview(Adafruit_GFX &gfx, const String &text) {
   const char *raw = text.c_str();
   if (raw[0] == '\0') {
     gfx.setCursor(kTextBox.x + 8, kTextBox.y + 28);
-    gfx.print("Tap INPUT to enter speech text");
+    gfx.print("Tap here for a sample phrase");
     return;
   }
 
@@ -143,6 +157,7 @@ void TtsApp::reset() {
   }
   cancelRequested = false;
   inputText = "hey";
+  phraseIndex = 0;
   numberText = "";
   keyboardOpen = false;
   keyboardMode = KEYBOARD_T9;
@@ -150,6 +165,7 @@ void TtsApp::reset() {
   state = State::Idle;
   setStatus("Enter text");
   closeKeyboard();
+  refreshVoiceCatalog();
   if (!taskRunning) {
     pcm.clear();
   }
@@ -172,6 +188,14 @@ bool TtsApp::update() {
   if (taskDone) {
     taskDone = false;
     finishSynthesis();
+    dirty = true;
+  }
+  // Streaming models start playing the first sentence while the rest of the
+  // text is still being synthesized.
+  if (kAutoPlaybackAfterSynthesis && state == State::Synthesizing &&
+      taskRunning && !cancelRequested &&
+      tts::modelStreamsPcm(modelVersion) && pcm.frameCount() > 0) {
+    startPlayback();
     dirty = true;
   }
   if (state == State::Playing) {
@@ -198,9 +222,17 @@ bool TtsApp::handleTouch(const TouchPoint &point) {
     openKeyboard();
     return true;
   }
+  if (uiTouchContains(kTextBox, point)) {
+    nextSamplePhrase();
+    return true;
+  }
   if (uiTouchContains(kBackendButton, point)) {
     press.press(kBackendButtonId);
-    toggleVocoderBackend();
+    if (tts::modelSupportsVocoderBackend(modelVersion)) {
+      toggleVocoderBackend();
+    } else {
+      cycleVoice();
+    }
     return true;
   }
   if (uiTouchContains(kParameterButton, point)) {
@@ -223,9 +255,7 @@ bool TtsApp::handleTouch(const TouchPoint &point) {
   if (uiTouchContains(kPlaybackButton, point)) {
     press.press(kPlaybackButtonId);
     if (state == State::Playing) {
-      stopAudio();
-      state = State::Ready;
-      setStatus("Ready");
+      stopPlayback();
       return true;
     }
     if (pcm.frameCount() > 0) {
@@ -274,9 +304,7 @@ bool TtsApp::handleMenuLongButton() {
 
 bool TtsApp::handlePowerButton() {
   if (state == State::Playing) {
-    stopAudio();
-    state = State::Ready;
-    setStatus("Ready");
+    stopPlayback();
     return true;
   }
   if (taskRunning || state == State::Synthesizing) {
@@ -307,6 +335,22 @@ void TtsApp::stopAudio() {
   playbackCursor = 0;
 }
 
+void TtsApp::stopPlayback() {
+  if (taskRunning) {
+    // Stopping a streamed utterance also abandons its remaining sentences.
+    cancelAndStop();
+    state = State::Synthesizing;
+    return;
+  }
+  stopAudio();
+  state = State::Ready;
+  setStatus("Ready");
+}
+
+bool TtsApp::synthesisBusy() const {
+  return taskRunning || state == State::Synthesizing;
+}
+
 void TtsApp::cancelAndStop() {
   stopAudio();
   if (taskRunning) {
@@ -323,10 +367,11 @@ void TtsApp::release() {
   }
   stopAudio();
   pcm.clear();
+  tts::releaseModelCache();
 }
 
 void TtsApp::openKeyboard() {
-  if (state == State::Synthesizing) {
+  if (synthesisBusy()) {
     return;
   }
   keyboardOpen = true;
@@ -338,7 +383,7 @@ void TtsApp::openKeyboard() {
 }
 
 void TtsApp::openNumberKeyboard(NumericSetting setting) {
-  if (state == State::Synthesizing) {
+  if (synthesisBusy()) {
     return;
   }
   numericSetting = setting;
@@ -357,6 +402,18 @@ void TtsApp::openNumberKeyboard(NumericSetting setting) {
                 ? "gl_iters"
                 : "packed_quant_tile",
             current);
+}
+
+void TtsApp::nextSamplePhrase() {
+  if (synthesisBusy()) {
+    return;
+  }
+  inputText = kSamplePhrases[phraseIndex];
+  snprintf(status, sizeof(status), "Phrase %u/%u",
+           static_cast<unsigned>(phraseIndex + 1),
+           static_cast<unsigned>(kSamplePhraseCount));
+  ttsAppLog("[tts-app] phrase=%u\n", static_cast<unsigned>(phraseIndex + 1));
+  phraseIndex = static_cast<uint8_t>((phraseIndex + 1) % kSamplePhraseCount);
 }
 
 void TtsApp::closeKeyboard() {
@@ -384,12 +441,13 @@ void TtsApp::applyNumberText() {
 }
 
 void TtsApp::toggleVocoderBackend() {
-  if (state == State::Synthesizing) {
+  if (synthesisBusy()) {
     return;
   }
-  if (modelVersion == tts::ModelVersion::V2) {
-    setStatus("V2 uses neural");
-    ttsAppLog("[tts-app] backend toggle ignored model=v2\n");
+  if (!tts::modelSupportsVocoderBackend(modelVersion)) {
+    setStatus("Choose voice");
+    ttsAppLog("[tts-app] backend toggle ignored model=%s; voice button active\n",
+              modelVersionName());
     return;
   }
   stopAudio();
@@ -405,17 +463,25 @@ void TtsApp::toggleVocoderBackend() {
 }
 
 void TtsApp::toggleModelVersion() {
-  if (state == State::Synthesizing) {
+  if (synthesisBusy()) {
     return;
   }
   stopAudio();
   pcm.clear();
-  modelVersion = modelVersion == tts::ModelVersion::V2
-                     ? tts::ModelVersion::V1
-                     : tts::ModelVersion::V2;
-  if (modelVersion == tts::ModelVersion::V2) {
+  if (modelVersion == tts::ModelVersion::V1) {
+    modelVersion = tts::ModelVersion::V2;
+  } else if (modelVersion == tts::ModelVersion::V2) {
+    modelVersion = tts::ModelVersion::Sano;
+  } else if (modelVersion == tts::ModelVersion::Sano) {
+    modelVersion = tts::ModelVersion::Atom;
+  } else {
+    modelVersion = tts::ModelVersion::V1;
+  }
+  if (modelVersion == tts::ModelVersion::V2 ||
+      modelVersion == tts::ModelVersion::Sano || modelVersion == tts::ModelVersion::Atom) {
     vocoderBackend = VocoderBackend::Neural;
   }
+  refreshVoiceCatalog();
   state = State::Idle;
   snprintf(status, sizeof(status), "Model: %s", modelVersionName());
   ttsAppLog("[tts-app] model=%s backend=%s\n", modelVersionName(),
@@ -427,7 +493,78 @@ const char *TtsApp::vocoderBackendName() const {
 }
 
 const char *TtsApp::modelVersionName() const {
-  return modelVersion == tts::ModelVersion::V1 ? "V1" : "V2";
+  switch (modelVersion) {
+  case tts::ModelVersion::V1:
+    return "V1";
+  case tts::ModelVersion::V2:
+    return "V2";
+  case tts::ModelVersion::Sano:
+    return "SANO";
+  case tts::ModelVersion::Atom:
+    return "ATOM";
+  case tts::ModelVersion::Auto:
+    return "AUTO";
+  }
+  return "?";
+}
+
+void TtsApp::refreshVoiceCatalog() {
+  char previousVoice[tts::kVoiceIdCapacity] = {};
+  strncpy(previousVoice, voiceName(), sizeof(previousVoice) - 1);
+
+  tts::ModelPaths paths;
+  tts::defaultModelPaths(paths);
+  paths.version = modelVersion;
+  tts::VoiceCatalog next;
+  tts::listAvailableVoices(paths, next);
+  if (next.count == 0) {
+    strncpy(next.entries[0].id, "default", tts::kVoiceIdCapacity - 1);
+    next.entries[0].id[tts::kVoiceIdCapacity - 1] = '\0';
+    next.count = 1;
+  }
+  voiceCatalog = next;
+  voiceIndex = 0;
+  for (uint8_t index = 0; index < voiceCatalog.count; ++index) {
+    if (strcmp(voiceCatalog.entries[index].id, previousVoice) == 0) {
+      voiceIndex = index;
+      break;
+    }
+  }
+  ttsAppLog("[tts-app] voices model=%s count=%u selected=%s\n",
+            modelVersionName(), static_cast<unsigned>(voiceCatalog.count),
+            voiceName());
+}
+
+void TtsApp::cycleVoice() {
+  if (synthesisBusy()) {
+    return;
+  }
+  if (voiceCatalog.count <= 1) {
+    snprintf(status, sizeof(status), "Voice: %s", voiceName());
+    ttsAppLog("[tts-app] voice selection unchanged model=%s voice=%s\n",
+              modelVersionName(), voiceName());
+    return;
+  }
+  stopAudio();
+  pcm.clear();
+  voiceIndex = static_cast<uint8_t>((voiceIndex + 1) % voiceCatalog.count);
+  state = State::Idle;
+  snprintf(status, sizeof(status), "Voice: %s", voiceName());
+  ttsAppLog("[tts-app] voice=%s model=%s\n", voiceName(),
+            modelVersionName());
+}
+
+const char *TtsApp::voiceName() const {
+  if (voiceCatalog.count == 0 || voiceIndex >= voiceCatalog.count ||
+      voiceCatalog.entries[voiceIndex].id[0] == '\0') {
+    return "default";
+  }
+  return voiceCatalog.entries[voiceIndex].id;
+}
+
+const char *TtsApp::voiceButtonLabel() const {
+  const char *name = voiceName();
+  return strlen(name) <= 8 ? name : "VOICE";
 }
 
 void TtsApp::drawKeyboard(Adafruit_GFX &gfx) {
@@ -483,15 +620,21 @@ void TtsApp::drawMain(Adafruit_GFX &gfx) {
     snprintf(parameterLabel, sizeof(parameterLabel), "TILE %u",
              static_cast<unsigned>(packedQuantTimeTile));
   }
-  uiDrawButton(gfx, kBackendButton,
-               vocoderBackend == VocoderBackend::GriffinLim ? "GL" : "NEURAL",
-               vocoderBackend == VocoderBackend::GriffinLim ||
-                   press.isPressed(kBackendButtonId));
+  const bool backendSupported =
+      tts::modelSupportsVocoderBackend(modelVersion);
+  uiDrawButton(
+      gfx, kBackendButton,
+      backendSupported
+          ? (vocoderBackend == VocoderBackend::GriffinLim ? "GL" : "NEURAL")
+          : voiceButtonLabel(),
+      (backendSupported &&
+       vocoderBackend == VocoderBackend::GriffinLim) ||
+          press.isPressed(kBackendButtonId));
   uiDrawButton(gfx, kParameterButton, parameterLabel,
                press.isPressed(kParameterButtonId));
   uiDrawButton(gfx, kModelButton, modelVersionName(),
-               modelVersion == tts::ModelVersion::V2 ||
-                   press.isPressed(kModelButtonId));
+               modelVersion != tts::ModelVersion::V1 ||
+                    press.isPressed(kModelButtonId));
 
   uiDrawButton(gfx, kInputButton, "INPUT", press.isPressed(kInputButtonId));
   uiDrawButton(gfx, kSpeakButton, "SPEAK",
@@ -536,7 +679,8 @@ bool TtsApp::handleKeyboardTouch(const TouchPoint &point) {
     }
   }
   if (event.action == KEY_OK) {
-    if (inputText != textBeforeKeyboard) {
+    // A running synthesis still owns pcm; its result is for the old text.
+    if (inputText != textBeforeKeyboard && !taskRunning) {
       stopAudio();
       pcm.clear();
       if (state != State::Synthesizing) {
@@ -564,6 +708,19 @@ bool TtsApp::startSynthesis() {
     state = State::Error;
     setStatus("No text");
     ttsAppLog("[tts-app] synth blocked empty text\n");
+    return true;
+  }
+
+  tts::ModelPaths paths;
+  tts::defaultModelPaths(paths);
+  paths.version = modelVersion;
+  paths.voice = voiceName();
+  char missing[96] = {};
+  if (!tts::modelFilesPresent(paths, missing, sizeof(missing))) {
+    state = State::Error;
+    snprintf(status, sizeof(status), "Missing %.80s", missing);
+    ttsAppLog("[tts-app] synth blocked model=%s missing=%s\n",
+              modelVersionName(), missing);
     return true;
   }
 
@@ -596,7 +753,8 @@ bool TtsApp::startSynthesis() {
 }
 
 bool TtsApp::startPlayback() {
-  if (taskRunning || pcm.frameCount() == 0) {
+  if (pcm.frameCount() == 0 ||
+      (taskRunning && !tts::modelStreamsPcm(modelVersion))) {
     return false;
   }
   stopAudio();
@@ -628,17 +786,21 @@ bool TtsApp::startPlayback() {
 
 void TtsApp::finishSynthesis() {
   if (lastResult.ok) {
-    state = State::Ready;
-    setStatus("Ready");
     ttsAppLog("[tts-app] synth ok frames=%u rate=%u elapsed_ms=%u\n",
               static_cast<unsigned>(lastResult.frames),
               static_cast<unsigned>(lastResult.sampleRateHz),
               static_cast<unsigned>(lastResult.elapsedMs));
+    if (state == State::Playing) {
+      return; // Streaming playback continues through the last sentence.
+    }
+    state = State::Ready;
+    setStatus("Ready");
     if (kAutoPlaybackAfterSynthesis) {
       startPlayback();
     }
     return;
   }
+  stopAudio();
   if (strcmp(lastResult.error, "Cancelled") == 0) {
     state = State::Idle;
     setStatus("Cancelled");
@@ -675,6 +837,7 @@ void TtsApp::synthesisTask() {
   tts::ModelPaths paths;
   tts::defaultModelPaths(paths);
   paths.version = modelVersion;
+  paths.voice = voiceName();
   tts::SynthesisOptions options;
   options.vocoderBackend = vocoderBackendName();
   options.griffinLimIterations = griffinLimIterations;
@@ -691,19 +854,27 @@ void TtsApp::synthesisTask() {
 size_t TtsApp::fillPlayback(void *user, int16_t *stereoFrames,
                             size_t frameCount) {
   TtsApp *app = static_cast<TtsApp *>(user);
-  if (app == nullptr || stereoFrames == nullptr || app->pcm.data() == nullptr) {
+  if (app == nullptr || stereoFrames == nullptr) {
     return 0;
   }
-  if (app->playbackCursor >= app->pcm.frameCount()) {
-    return 0;
+  // Read before copying: once synthesis has finished, all of its PCM is
+  // already appended, so an empty copy really is the end.
+  const bool producing = app->taskRunning.load();
+  const size_t frames =
+      app->pcm.copyMono(app->playbackCursor, stereoFrames, frameCount);
+  if (frames == 0) {
+    if (!producing) {
+      return 0;
+    }
+    // Streaming caught up with synthesis: play silence until the next
+    // sentence arrives.
+    memset(stereoFrames, 0, frameCount * 2 * sizeof(int16_t));
+    return frameCount;
   }
-  const size_t available = app->pcm.frameCount() - app->playbackCursor;
-  const size_t frames = available < frameCount ? available : frameCount;
-  const int16_t *src = app->pcm.data() + app->playbackCursor;
-  for (size_t i = 0; i < frames; i++) {
-    const int16_t sample = src[i];
-    stereoFrames[i * 2] = sample;
-    stereoFrames[i * 2 + 1] = sample;
+  // Widen the mono copy to stereo in place, back to front.
+  for (size_t i = frames; i-- > 0;) {
+    stereoFrames[i * 2 + 1] = stereoFrames[i];
+    stereoFrames[i * 2] = stereoFrames[i];
   }
   app->playbackCursor += frames;
   return frames;

@@ -3,6 +3,7 @@
 #include "tts/tts_ggml_psram_buffer.h"
 #include "inflect-nano.h"
 #include "vocoder_quant_math.h"
+#include "atom_synthesizer.h"
 #include "sys/psram_allocator.h"
 
 #include <Arduino.h>
@@ -10,18 +11,23 @@
 
 #if __has_include(<esp_pthread.h>)
 #include <esp_pthread.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #define TTS_HAS_ESP_PTHREAD 1
 #else
 #define TTS_HAS_ESP_PTHREAD 0
 #endif
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <memory>
 #include <string>
 #include <sys/stat.h>
@@ -71,6 +77,10 @@ namespace {
 #define INFLECT_PROFILE_VOCODER_OPS 0
 #endif
 
+#ifndef INFLECT_PROFILE_VOCODER_DETAIL
+#define INFLECT_PROFILE_VOCODER_DETAIL 0
+#endif
+
 #ifndef INFLECT_ACOUSTIC_SKIP_POSTNET
 #define INFLECT_ACOUSTIC_SKIP_POSTNET 0
 #endif
@@ -104,17 +114,21 @@ public:
     if (esp_pthread_get_cfg(&previous_) != ESP_OK) {
       previous_ = esp_pthread_get_default_config();
     }
-    if (previous_.stack_size >= INFLECT_PTHREAD_STACK_BYTES) {
-      return;
-    }
-
     esp_pthread_cfg_t configured = previous_;
-    configured.stack_size = INFLECT_PTHREAD_STACK_BYTES;
+    configured.stack_size = std::max(configured.stack_size, size_t(INFLECT_PTHREAD_STACK_BYTES));
+    // All neural models use the same two-worker GGML pool. A worker must
+    // not preempt the caller on its core while spinning at a graph barrier.
+    configured.prio = uxTaskPriorityGet(nullptr);
+#if !defined(CONFIG_FREERTOS_UNICORE) || !CONFIG_FREERTOS_UNICORE
+    configured.pin_to_core = 1 - xPortGetCoreID();
+#endif
     if (esp_pthread_set_cfg(&configured) == ESP_OK) {
       restore_ = true;
       ttsLog("[tts] pthread worker stack bytes=%u previous=%u\n",
              static_cast<unsigned>(configured.stack_size),
              static_cast<unsigned>(previous_.stack_size));
+      ttsLog("[tts] ggml worker core=%d priority=%d\n",
+             configured.pin_to_core, configured.prio);
     } else {
       ttsLog("[tts] pthread worker stack configuration failed bytes=%u\n",
              static_cast<unsigned>(configured.stack_size));
@@ -136,7 +150,10 @@ private:
   bool restore_ = false;
 };
 #else
-class InflectPthreadStackScope {};
+class InflectPthreadStackScope {
+public:
+  InflectPthreadStackScope() = default;
+};
 #endif
 
 const char *inflectBackendLabel() {
@@ -151,13 +168,50 @@ const char *inflectBackendLabel() {
 #endif
 }
 
+#if INFLECT_PROFILE_VOCODER_OPS
+struct HotScratchProfile {
+  std::atomic<uint32_t> internalBytes{0}, psramBytes{0}, fallbacks{0}, requiredFailures{0};
+  std::atomic<uint32_t> largestRequest{0}, minimumInternalFree{UINT32_MAX};
+} hotScratchProfile;
+
+void resetHotScratchProfile() {
+  hotScratchProfile.internalBytes = 0;
+  hotScratchProfile.psramBytes = 0;
+  hotScratchProfile.fallbacks = 0;
+  hotScratchProfile.requiredFailures = 0;
+  hotScratchProfile.largestRequest = 0;
+  hotScratchProfile.minimumInternalFree = UINT32_MAX;
+}
+
+void recordHotScratch(size_t bytes, bool internal, bool fallback, bool failed) {
+  if (failed) hotScratchProfile.requiredFailures.fetch_add(1, std::memory_order_relaxed);
+  else if (internal) hotScratchProfile.internalBytes.fetch_add(bytes, std::memory_order_relaxed);
+  else hotScratchProfile.psramBytes.fetch_add(bytes, std::memory_order_relaxed);
+  if (fallback) hotScratchProfile.fallbacks.fetch_add(1, std::memory_order_relaxed);
+  uint32_t largest = hotScratchProfile.largestRequest.load(std::memory_order_relaxed);
+  while (largest < bytes && !hotScratchProfile.largestRequest.compare_exchange_weak(
+      largest, bytes, std::memory_order_relaxed)) {}
+  const uint32_t free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  uint32_t minimum = hotScratchProfile.minimumInternalFree.load(std::memory_order_relaxed);
+  while (minimum > free && !hotScratchProfile.minimumInternalFree.compare_exchange_weak(
+      minimum, free, std::memory_order_relaxed)) {}
+}
+#endif
+
 void *inflectScratchAlloc(size_t bytes, inflect::ScratchMemoryKind kind) {
   if (bytes == 0) {
     return nullptr;
   }
-  return kind == inflect::ScratchMemoryKind::InternalPreferred
-             ? psram::allocateInternalOrPsram(bytes)
-             : psram::allocate(bytes);
+  if (kind != inflect::ScratchMemoryKind::InternalPreferred &&
+      kind != inflect::ScratchMemoryKind::InternalRequired) return psram::allocate(bytes);
+  void *memory = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  const bool internal = memory != nullptr;
+  const bool fallback = !internal && kind == inflect::ScratchMemoryKind::InternalPreferred;
+  if (fallback) memory = psram::allocate(bytes);
+#if INFLECT_PROFILE_VOCODER_OPS
+  recordHotScratch(bytes, internal, fallback, memory == nullptr);
+#endif
+  return memory;
 }
 
 void inflectScratchFree(void *ptr) { psram::release(ptr); }
@@ -179,6 +233,10 @@ alignas(16) constexpr int8_t kInflectQ4ZeroPoint[16] = {
 };
 
 alignas(16) constexpr int8_t kInflectS8Zeros[16] = {};
+
+alignas(16) DRAM_ATTR const uint32_t kInflectMagnitudeMask[4] = {
+    0x7fffffffU, 0x7fffffffU, 0x7fffffffU, 0x7fffffffU,
+};
 
 typedef uint16_t InflectAliasU16 __attribute__((may_alias));
 typedef uint32_t InflectAliasU32 __attribute__((may_alias));
@@ -209,6 +267,36 @@ inflectFloatFromBits(uint32_t bits) {
   return value;
 }
 
+IRAM_ATTR __attribute__((always_inline)) inline float
+inflectAbsoluteMax32(const float *source) {
+  if ((reinterpret_cast<uintptr_t>(source) & 15U) != 0U)
+    return inflect::vocoder_quant::absolute_max_bits_32(source);
+  const float *input = source;
+  const uint32_t *mask = kInflectMagnitudeMask;
+  uint32_t lane0, lane1, lane2, lane3;
+  // Integer SIMD can reduce float magnitudes without converting them to
+  // fixed point: clear the sign bit, then compare four positive bit patterns.
+  __asm__ volatile(
+      "ee.vld.128.ip q7,%[mask],0\n"
+      "ee.zero.q q1\n"
+      ".rept 8\n"
+      "ee.vld.128.ip q0,%[input],16\n"
+      "ee.andq q0,q0,q7\n"
+      "ee.vmax.s32 q1,q1,q0\n"
+      ".endr\n"
+      "ee.movi.32.a q1,%[lane0],0\n"
+      "ee.movi.32.a q1,%[lane1],1\n"
+      "ee.movi.32.a q1,%[lane2],2\n"
+      "ee.movi.32.a q1,%[lane3],3\n"
+      : [input] "+r"(input), [lane0] "=&r"(lane0), [lane1] "=&r"(lane1),
+        [lane2] "=&r"(lane2), [lane3] "=&r"(lane3)
+      : [mask] "r"(mask)
+      : "memory");
+  const uint32_t maximum = std::max(std::max(lane0, lane1), std::max(lane2, lane3));
+  return maximum > 0x7f800000U ? inflect::vocoder_quant::absolute_max_32(source)
+                               : inflectFloatFromBits(maximum);
+}
+
 IRAM_ATTR __attribute__((always_inline)) inline int
 inflectRoundHalfAwayAdd(float value) {
   const uint32_t bits = inflectFloatBits(value);
@@ -222,11 +310,15 @@ inflectRoundHalfAwayAdd(float value) {
 
 IRAM_ATTR __attribute__((always_inline)) inline float
 inflectCachePositiveScaleFp16(float scale) {
+  const uint32_t bits = inflectFloatBits(scale);
+  if (inflect::vocoder_quant::is_normal_fp16_scale(bits)) {
+    return inflectFloatFromBits(
+        inflect::vocoder_quant::round_normal_fp16_scale_bits(bits));
+  }
   constexpr float kScaleToInf = 0x1.0p+112f;
   constexpr float kScaleToZero = 0x1.0p-110f;
   float base = (scale * kScaleToInf) * kScaleToZero;
 
-  const uint32_t bits = inflectFloatBits(scale);
   const uint32_t shifted = bits + bits;
   uint32_t bias = shifted & 0xff000000U;
   if (bias < 0x71000000U) {
@@ -288,12 +380,11 @@ inflectQuantizeF32ToQ8Blocks32Impl(
     uint64_t *scaleCycles,
     uint64_t *convertCycles) {
   for (size_t block = 0; block < blocks; ++block) {
-#if INFLECT_PROFILE_VOCODER_OPS
+#if INFLECT_PROFILE_VOCODER_OPS && INFLECT_PROFILE_VOCODER_DETAIL
     const uint32_t maxStarted = inflectCycles();
 #endif
-    const float maximum =
-        inflect::vocoder_quant::absolute_max_32(source);
-#if INFLECT_PROFILE_VOCODER_OPS
+    const float maximum = inflectAbsoluteMax32(source);
+#if INFLECT_PROFILE_VOCODER_OPS && INFLECT_PROFILE_VOCODER_DETAIL
     const uint32_t maxFinished = inflectCycles();
 #endif
     const float scale = maximum / 127.0f;
@@ -301,13 +392,13 @@ inflectQuantizeF32ToQ8Blocks32Impl(
         scale != 0.0f ? 1.0f / scale : 0.0f;
     cachedScales[block] =
         inflectCachePositiveScaleFp16(scale);
-#if INFLECT_PROFILE_VOCODER_OPS
+#if INFLECT_PROFILE_VOCODER_OPS && INFLECT_PROFILE_VOCODER_DETAIL
     const uint32_t scaleFinished = inflectCycles();
 #endif
     if constexpr (SkipZeroBlocks) {
       if (maximum == 0.0f) {
         inflectStoreZeroS8Blocks32(destination, 1);
-#if INFLECT_PROFILE_VOCODER_OPS
+#if INFLECT_PROFILE_VOCODER_OPS && INFLECT_PROFILE_VOCODER_DETAIL
         const uint32_t convertFinished = inflectCycles();
         if (maxCycles != nullptr) {
           *maxCycles +=
@@ -351,7 +442,7 @@ inflectQuantizeF32ToQ8Blocks32Impl(
       destination[index + 2] = static_cast<int8_t>(value2);
       destination[index + 3] = static_cast<int8_t>(value3);
     }
-#if INFLECT_PROFILE_VOCODER_OPS
+#if INFLECT_PROFILE_VOCODER_OPS && INFLECT_PROFILE_VOCODER_DETAIL
     const uint32_t convertFinished = inflectCycles();
     if (maxCycles != nullptr) {
       *maxCycles +=
@@ -474,22 +565,22 @@ IRAM_ATTR void inflectUnpackQ4Blocks32(
 IRAM_ATTR __attribute__((always_inline)) inline int32_t
 inflectDotS8Block32(const int8_t *&weight, const int8_t *&input) {
   int32_t sum;
-  int32_t zero;
   __asm__ volatile(
       "ee.zero.accx\n"
       "ee.vld.128.ip q0,%[weight],16\n"
       "ee.vld.128.ip q1,%[input],16\n"
-      "ee.vmulas.s8.accx q0,q1\n"
-      "ee.vld.128.ip q0,%[weight],16\n"
+      // Fuse the first MAC with loading the second weight vector. Unlike
+      // the reference matvec's row prefetch, this never reads past the block.
+      "ee.vmulas.s8.accx.ld.ip q0,%[weight],16,q1,q0\n"
       "ee.vld.128.ip q1,%[input],16\n"
       "ee.vmulas.s8.accx q0,q1\n"
-      "movi.n %[zero],0\n"
       "nop\n"
-      "ee.srs.accx %[sum],%[zero],0\n"
+      "nop\n"
+      // A 32-element s8 dot fits in int32; no saturating shift is needed.
+      "rur.accx_0 %[sum]\n"
       : [weight] "+r"(weight),
         [input] "+r"(input),
-        [sum] "=&r"(sum),
-        [zero] "=&r"(zero)
+        [sum] "=&r"(sum)
       :
       : "memory");
   return sum;
@@ -605,6 +696,140 @@ IRAM_ATTR void inflectDotS8ScaledBlocks32(
 #endif
 #endif
 
+#if defined(INFLECT_LOW_MEMORY) && TTS_HAS_S8_DOT_SIMD
+// Four dots share eight Q registers. The loads following the first two MAC
+// pairs also cover ACCX read latency; there is no speculative end-of-row load.
+IRAM_ATTR __attribute__((always_inline)) inline void
+inflectDotS8Block32Pair(
+    const int8_t *&weight0, const int8_t *&weight1,
+    const int8_t *&input0, const int8_t *&input1,
+    int32_t &sum00, int32_t &sum01, int32_t &sum10, int32_t &sum11) {
+  __asm__ volatile(
+      "ee.vld.128.ip q0,%[w0],16\n"
+      "ee.vld.128.ip q4,%[x0],16\n"
+      "ee.vld.128.ip q5,%[x0],16\n"
+      "ee.zero.accx\n"
+      "ee.vmulas.s8.accx.ld.ip q1,%[w0],16,q0,q4\n"
+      "ee.vmulas.s8.accx q1,q5\n"
+      "ee.vld.128.ip q6,%[x1],16\n"
+      "ee.vld.128.ip q7,%[x1],16\n"
+      "rur.accx_0 %[s00]\n"
+      "ee.zero.accx\n"
+      "ee.vmulas.s8.accx q0,q6\n"
+      "ee.vmulas.s8.accx q1,q7\n"
+      "ee.vld.128.ip q2,%[w1],16\n"
+      "ee.vld.128.ip q3,%[w1],16\n"
+      "rur.accx_0 %[s01]\n"
+      "ee.zero.accx\n"
+      "ee.vmulas.s8.accx q2,q4\n"
+      "ee.vmulas.s8.accx q3,q5\n"
+      "nop\n"
+      "nop\n"
+      "rur.accx_0 %[s10]\n"
+      "ee.zero.accx\n"
+      "ee.vmulas.s8.accx q2,q6\n"
+      "ee.vmulas.s8.accx q3,q7\n"
+      "nop\n"
+      "nop\n"
+      "rur.accx_0 %[s11]\n"
+      : [w0] "+&r"(weight0), [w1] "+&r"(weight1),
+        [x0] "+&r"(input0), [x1] "+&r"(input1),
+        [s00] "=&r"(sum00), [s01] "=&r"(sum01),
+        [s10] "=&r"(sum10), [s11] "=&r"(sum11)
+      :
+      : "memory");
+}
+
+template <bool SkipZeroScaleBlocks>
+IRAM_ATTR TTS_INFLECT_O3 __attribute__((always_inline)) inline void
+inflectDotS8ScaledPairBlocks32Impl(
+    const int8_t *weights, const float *weightScales,
+    const int8_t *inputs, const float *inputScales,
+    float *results, size_t blocks, size_t rows, size_t resultStride) {
+  const size_t valueStride = blocks * 32;
+  size_t row = 0;
+  for (; row + 1 < rows; row += 2) {
+    const int8_t *weight0 = weights;
+    const int8_t *weight1 = weights + valueStride;
+    const int8_t *input0 = inputs + row * valueStride;
+    const int8_t *input1 = input0 + valueStride;
+    const float *scale0 = inputScales + row * blocks;
+    const float *scale1 = scale0 + blocks;
+    float result00 = 0.0f, result01 = 0.0f;
+    float result10 = 0.0f, result11 = 0.0f;
+    for (size_t block = 0; block < blocks; ++block) {
+      const float x0 = scale0[block], x1 = scale1[block];
+      const float w0 = weightScales[block], w1 = weightScales[blocks + block];
+      if constexpr (SkipZeroScaleBlocks) {
+        if (x0 == 0.0f || x1 == 0.0f) {
+          // Sparse transpose packing deliberately leaves zero-block bytes
+          // unwritten. Never issue a vector load for those blocks.
+          if (x0 != 0.0f) {
+            const int8_t *w = weight0, *x = input0;
+            result00 += static_cast<float>(inflectDotS8Block32(w, x)) * w0 * x0;
+            w = weight1; x = input0;
+            result10 += static_cast<float>(inflectDotS8Block32(w, x)) * w1 * x0;
+          }
+          if (x1 != 0.0f) {
+            const int8_t *w = weight0, *x = input1;
+            result01 += static_cast<float>(inflectDotS8Block32(w, x)) * w0 * x1;
+            w = weight1; x = input1;
+            result11 += static_cast<float>(inflectDotS8Block32(w, x)) * w1 * x1;
+          }
+          weight0 += 32; weight1 += 32;
+          input0 += 32; input1 += 32;
+          continue;
+        }
+      }
+      int32_t sum00, sum01, sum10, sum11;
+      inflectDotS8Block32Pair(weight0, weight1, input0, input1,
+                            sum00, sum01, sum10, sum11);
+      // Each output retains the old block order and (sum * wscale) * xscale.
+      result00 += static_cast<float>(sum00) * w0 * x0;
+      result01 += static_cast<float>(sum01) * w0 * x1;
+      result10 += static_cast<float>(sum10) * w1 * x0;
+      result11 += static_cast<float>(sum11) * w1 * x1;
+    }
+    results[row] = result00;
+    results[row + 1] = result01;
+    results[resultStride + row] = result10;
+    results[resultStride + row + 1] = result11;
+  }
+  if (row < rows) {
+    for (size_t channel = 0; channel < 2; ++channel) {
+      inflectDotS8ScaledBlocks32Impl<SkipZeroScaleBlocks, false>(
+          weights + channel * valueStride, weightScales + channel * blocks,
+          inputs + row * valueStride, inputScales + row * blocks,
+          results + channel * resultStride + row, blocks, 1, nullptr, nullptr);
+    }
+  }
+}
+
+IRAM_ATTR TTS_INFLECT_O3 __attribute__((noinline))
+void inflectDotS8ScaledPairBlocks32(
+    const int8_t *weights, const float *weightScales,
+    const int8_t *inputs, const float *inputScales,
+    float *results, size_t blocks, size_t rows, size_t resultStride,
+    bool skipZeroScaleBlocks, uint64_t *dotCycles, uint64_t *scaleCycles) {
+  // Detailed probes deliberately use the existing per-block instrumentation.
+  // Normal operator profiling measures the paired kernel as a whole.
+  if (dotCycles != nullptr || scaleCycles != nullptr) {
+    for (size_t channel = 0; channel < 2; ++channel) {
+      inflectDotS8ScaledBlocks32(
+          weights + channel * blocks * 32, weightScales + channel * blocks,
+          inputs, inputScales, results + channel * resultStride,
+          blocks, rows, skipZeroScaleBlocks, dotCycles, scaleCycles);
+    }
+  } else if (skipZeroScaleBlocks) {
+    inflectDotS8ScaledPairBlocks32Impl<true>(
+        weights, weightScales, inputs, inputScales, results, blocks, rows, resultStride);
+  } else {
+    inflectDotS8ScaledPairBlocks32Impl<false>(
+        weights, weightScales, inputs, inputScales, results, blocks, rows, resultStride);
+  }
+}
+#endif
+
 void inflectTraceHeap(const char *label) {
 #if defined(ESP_PLATFORM)
   const size_t internalFree =
@@ -631,6 +856,9 @@ void configureInflectRuntime(
     int packedQuantTimeTile,
     bool (*shouldCancel)(void *),
     void *cancelUser) {
+#if INFLECT_PROFILE_VOCODER_OPS
+  resetHotScratchProfile();
+#endif
   inflect::RuntimeConfig config;
   config.weight_buffer_type = tts::psramCpuBufferType;
   config.now_ms = inflectMillis;
@@ -638,6 +866,15 @@ void configureInflectRuntime(
   config.scratch_alloc = inflectScratchAlloc;
   config.scratch_free = inflectScratchFree;
   config.trace_heap = inflectTraceHeap;
+#if defined(ESP_PLATFORM)
+  config.scratch_memory_info = [](inflect::ScratchMemoryKind kind,
+                                  size_t *freeBytes, size_t *largestBlock) {
+    if (kind != inflect::ScratchMemoryKind::Psram) return false;
+    *freeBytes = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    *largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return true;
+  };
+#endif
   config.cancelled = shouldCancel;
   config.cancellation_user = cancelUser;
 #if defined(INFLECT_LOW_MEMORY)
@@ -645,6 +882,7 @@ void configureInflectRuntime(
 #if TTS_HAS_S8_DOT_SIMD
   config.dot_s8_blocks_32 = inflectDotS8Blocks32;
   config.dot_s8_scaled_blocks_32 = inflectDotS8ScaledBlocks32;
+  config.dot_s8_scaled_pair_blocks_32 = inflectDotS8ScaledPairBlocks32;
   config.unpack_q4_0_blocks_32 = inflectUnpackQ4Blocks32;
   config.quantize_f32_to_q8_blocks_32 =
       inflectQuantizeF32ToQ8Blocks32;
@@ -652,6 +890,9 @@ void configureInflectRuntime(
       inflectStoreZeroS8Blocks32;
 #endif
   config.packed_quant_time_tile = packedQuantTimeTile;
+  config.packed_conv1d_scratch_budget = 32 * 1024;
+  ttsLog("[tts] q4 Conv1D scratch budget bytes_per_worker=%u tile_max=%d\n",
+         static_cast<unsigned>(config.packed_conv1d_scratch_budget), packedQuantTimeTile);
 #endif
   config.backend_label = inflectBackendLabel();
   inflect::configure_runtime(config);
@@ -661,6 +902,22 @@ const char *selectedVocoderBackend(const SynthesisOptions &options) {
   return (options.vocoderBackend != nullptr && options.vocoderBackend[0] != '\0')
              ? options.vocoderBackend
              : buildVocoderBackend();
+}
+
+const char *modelVersionLabel(ModelVersion version) {
+  switch (version) {
+  case ModelVersion::V1:
+    return "v1";
+  case ModelVersion::V2:
+    return "v2";
+  case ModelVersion::Sano:
+    return "sano";
+  case ModelVersion::Atom:
+    return "atom-v3";
+  case ModelVersion::Auto:
+    return "auto";
+  }
+  return "unknown";
 }
 
 bool isGriffinLimBackend(const char *backend) {
@@ -680,6 +937,17 @@ constexpr const char *kV2GenericModelPath =
     "/sdcard/tts/InflectV2/model.gguf";
 constexpr const char *kV2LexiconPath =
     "/sdcard/tts/InflectV2/lexicon.bin";
+constexpr const char *kSanoModelPath =
+    "/sdcard/tts/SanoPiperlite/model.gguf";
+constexpr const char *kSanoLexiconPath =
+    "/sdcard/tts/SanoPiperlite/lexicon.snl";
+constexpr const char *kSanoDirectory = "/sdcard/tts/SanoPiperlite";
+constexpr const char *kAtomModelPath = "/sdcard/tts/InflectAtomV3/model.gguf";
+constexpr const char *kAtomLexiconPath = "/sdcard/tts/InflectAtomV3/lexicon.alx";
+constexpr const char *kDefaultVoice = "default";
+constexpr const char *kSanoModelFilename = "model.gguf";
+constexpr const char *kSanoLexiconFilename = "lexicon.snl";
+constexpr size_t kResolvedSanoPathCapacity = 192;
 
 void ttsLog(const char *format, ...) {
   char line[320];
@@ -733,6 +1001,88 @@ bool fileExists(const char *path) {
   return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
+bool isSafeVoiceId(const char *voice) {
+  if (voice == nullptr || voice[0] == '\0' ||
+      strcmp(voice, ".") == 0 || strcmp(voice, "..") == 0) {
+    return false;
+  }
+  for (const unsigned char *cursor =
+           reinterpret_cast<const unsigned char *>(voice);
+       *cursor != '\0'; ++cursor) {
+    if (!std::isalnum(*cursor) && *cursor != '_' && *cursor != '-' &&
+        *cursor != '.') {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool isDefaultVoice(const char *voice) {
+  return voice == nullptr || voice[0] == '\0' ||
+         strcmp(voice, kDefaultVoice) == 0;
+}
+
+bool copyPath(char *out, size_t outSize, const char *path) {
+  if (out == nullptr || outSize == 0 || path == nullptr) {
+    return false;
+  }
+  const int written = snprintf(out, outSize, "%s", path);
+  return written >= 0 && static_cast<size_t>(written) < outSize;
+}
+
+bool resolveSanoPaths(const ModelPaths &paths, char *modelPath,
+                      size_t modelPathSize, char *lexiconPath,
+                      size_t lexiconPathSize) {
+  if (isDefaultVoice(paths.voice)) {
+    return copyPath(modelPath, modelPathSize, paths.sanoModel) &&
+           copyPath(lexiconPath, lexiconPathSize, paths.sanoLexicon);
+  }
+  if (!isSafeVoiceId(paths.voice)) {
+    return false;
+  }
+  const char *directory = paths.sanoDirectory != nullptr
+                              ? paths.sanoDirectory
+                              : kSanoDirectory;
+  const int modelWritten = snprintf(modelPath, modelPathSize, "%s/%s/%s",
+                                    directory, paths.voice,
+                                    kSanoModelFilename);
+  const int lexiconWritten = snprintf(
+      lexiconPath, lexiconPathSize, "%s/%s/%s", directory, paths.voice,
+      kSanoLexiconFilename);
+  return modelWritten >= 0 && lexiconWritten >= 0 &&
+         static_cast<size_t>(modelWritten) < modelPathSize &&
+         static_cast<size_t>(lexiconWritten) < lexiconPathSize;
+}
+
+void addVoice(VoiceCatalog &catalog, const char *voice) {
+  if (catalog.count >= kMaxVoiceCount || !isSafeVoiceId(voice)) {
+    return;
+  }
+  for (uint8_t index = 0; index < catalog.count; ++index) {
+    if (strcmp(catalog.entries[index].id, voice) == 0) {
+      return;
+    }
+  }
+  if (strlen(voice) >= kVoiceIdCapacity) {
+    return;
+  }
+  strncpy(catalog.entries[catalog.count].id, voice, kVoiceIdCapacity - 1);
+  catalog.entries[catalog.count].id[kVoiceIdCapacity - 1] = '\0';
+  ++catalog.count;
+}
+
+void sortVoices(VoiceCatalog &catalog) {
+  std::sort(catalog.entries, catalog.entries + catalog.count,
+            [](const VoiceInfo &left, const VoiceInfo &right) {
+              const bool leftDefault = strcmp(left.id, kDefaultVoice) == 0;
+              const bool rightDefault = strcmp(right.id, kDefaultVoice) == 0;
+              if (leftDefault != rightDefault) {
+                return leftDefault;
+              }
+              return strcmp(left.id, right.id) < 0;
+            });
+}
+
 bool v1FilesPresentForBackend(const ModelPaths &paths,
                               const char *vocoderBackend) {
   return fileExists(paths.acoustic) &&
@@ -742,6 +1092,14 @@ bool v1FilesPresentForBackend(const ModelPaths &paths,
 
 bool v2FilesPresent(const ModelPaths &paths) {
   return fileExists(paths.v2Model) && fileExists(paths.v2Lexicon);
+}
+
+bool sanoFilesPresent(const ModelPaths &paths) {
+  char modelPath[kResolvedSanoPathCapacity] = {};
+  char lexiconPath[kResolvedSanoPathCapacity] = {};
+  return resolveSanoPaths(paths, modelPath, sizeof(modelPath), lexiconPath,
+                          sizeof(lexiconPath)) &&
+         fileExists(modelPath) && fileExists(lexiconPath);
 }
 
 bool hasTerminalPunctuation(const std::string &text) {
@@ -772,9 +1130,19 @@ ModelVersion selectedModelVersion(const ModelPaths &paths,
   if (v1FilesPresentForBackend(paths, vocoderBackend)) {
     return ModelVersion::V1;
   }
+  if (sanoFilesPresent(paths)) {
+    return ModelVersion::Sano;
+  }
+  if (fileExists(paths.atomModel) && fileExists(paths.atomLexicon)) {
+    return ModelVersion::Atom;
+  }
   if (fileExists(paths.v2Model) || fileExists(paths.v2Lexicon)) {
     return ModelVersion::V2;
   }
+  if (fileExists(paths.sanoModel) || fileExists(paths.sanoLexicon)) {
+    return ModelVersion::Sano;
+  }
+  if (fileExists(paths.atomModel) || fileExists(paths.atomLexicon)) return ModelVersion::Atom;
   return ModelVersion::V1;
 }
 
@@ -806,6 +1174,11 @@ void logFloatAudioStats(const char *label, const std::vector<float> &audio) {
          label, minValue, maxValue, peak, rms);
 }
 
+// Atom keeps its weights (about 0.7 MB of PSRAM) and lexicon handle between
+// utterances, which saves the SD read on every tap after the first.
+std::unique_ptr<inflect::AtomSynthesizer> cachedAtom;
+std::string cachedAtomModel, cachedAtomLexicon;
+
 } // namespace
 
 PcmBuffer::~PcmBuffer() { clear(); }
@@ -827,11 +1200,18 @@ bool PcmBuffer::reserve(size_t nextCapacity) {
            static_cast<unsigned>(grown * sizeof(int16_t)));
     return false;
   }
+  // Readers only touch the old buffer under the lock, so copying it first
+  // keeps the lock to a pointer swap.
   if (pcm != nullptr && frames > 0) {
     memcpy(next, pcm, frames * sizeof(int16_t));
   }
-  psram::release(pcm);
-  pcm = next;
+  int16_t *previous = nullptr;
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    previous = pcm;
+    pcm = next;
+  }
+  psram::release(previous);
   capacity = grown;
   ttsLog("[tts] pcm capacity frames=%u bytes=%u\n",
          static_cast<unsigned>(capacity),
@@ -846,12 +1226,25 @@ bool PcmBuffer::appendMono(const int16_t *samples, size_t count) {
   if (samples == nullptr || !reserve(frames + count)) {
     return false;
   }
+  // Samples are written before the count publishes them to readers.
   memcpy(pcm + frames, samples, count * sizeof(int16_t));
   frames += count;
   return true;
 }
 
+size_t PcmBuffer::copyMono(size_t offset, int16_t *dst, size_t count) const {
+  std::lock_guard<std::mutex> guard(lock);
+  const size_t available = frames.load();
+  if (pcm == nullptr || offset >= available) {
+    return 0;
+  }
+  const size_t copied = std::min(count, available - offset);
+  memcpy(dst, pcm + offset, copied * sizeof(int16_t));
+  return copied;
+}
+
 void PcmBuffer::clear() {
+  std::lock_guard<std::mutex> guard(lock);
   if (pcm != nullptr) {
     psram::release(pcm);
     pcm = nullptr;
@@ -859,6 +1252,12 @@ void PcmBuffer::clear() {
   frames = 0;
   capacity = 0;
   sampleRate = 24000;
+}
+
+void releaseModelCache() {
+  cachedAtom.reset();
+  cachedAtomModel.clear();
+  cachedAtomLexicon.clear();
 }
 
 bool defaultModelPaths(ModelPaths &paths) {
@@ -872,12 +1271,81 @@ bool defaultModelPaths(ModelPaths &paths) {
     paths.v2Model = kV2MicroModelPath;
   }
   paths.v2Lexicon = kV2LexiconPath;
+  paths.sanoModel = kSanoModelPath;
+  paths.sanoLexicon = kSanoLexiconPath;
+  paths.sanoDirectory = kSanoDirectory;
+  paths.atomModel = kAtomModelPath;
+  paths.atomLexicon = kAtomLexiconPath;
+  paths.voice = kDefaultVoice;
   paths.version = ModelVersion::Auto;
   return true;
 }
 
+bool listAvailableVoices(const ModelPaths &paths, VoiceCatalog &catalog) {
+  catalog = VoiceCatalog();
+  if (paths.version == ModelVersion::Atom) {
+    for (const char *voice : {"hope", "sophia", "cassidy", "james", "jasper", "mark"}) addVoice(catalog, voice);
+    return true;
+  }
+  addVoice(catalog, kDefaultVoice);
+
+  if (paths.version != ModelVersion::Sano) {
+    return true;
+  }
+
+  const char *directory = paths.sanoDirectory != nullptr
+                              ? paths.sanoDirectory
+                              : kSanoDirectory;
+  DIR *dir = opendir(directory);
+  if (dir == nullptr) {
+    return true;
+  }
+
+  while (dirent *entry = readdir(dir)) {
+    if (entry->d_name[0] == '\0' || !isSafeVoiceId(entry->d_name)) {
+      continue;
+    }
+    char modelPath[kResolvedSanoPathCapacity] = {};
+    char lexiconPath[kResolvedSanoPathCapacity] = {};
+    const int modelWritten = snprintf(modelPath, sizeof(modelPath), "%s/%s/%s",
+                                      directory, entry->d_name,
+                                      kSanoModelFilename);
+    const int lexiconWritten = snprintf(
+        lexiconPath, sizeof(lexiconPath), "%s/%s/%s", directory,
+        entry->d_name, kSanoLexiconFilename);
+    if (modelWritten < 0 || lexiconWritten < 0 ||
+        static_cast<size_t>(modelWritten) >= sizeof(modelPath) ||
+        static_cast<size_t>(lexiconWritten) >= sizeof(lexiconPath) ||
+        !fileExists(modelPath) || !fileExists(lexiconPath)) {
+      continue;
+    }
+    addVoice(catalog, entry->d_name);
+  }
+  closedir(dir);
+  sortVoices(catalog);
+  return true;
+}
+
+bool modelSupportsVocoderBackend(ModelVersion version) {
+  return version == ModelVersion::V1;
+}
+
+bool modelStreamsPcm(ModelVersion version) {
+  return version == ModelVersion::Atom;
+}
+
 bool modelFilesPresentForBackend(const ModelPaths &paths, const char *vocoderBackend,
                                  char *missing, size_t missingSize) {
+  if (selectedModelVersion(paths, vocoderBackend) == ModelVersion::Atom) {
+    for (const char *path : {paths.atomModel, paths.atomLexicon}) {
+      if (!fileExists(path)) {
+        copyError(missing, missingSize, path != nullptr ? path : "Atom paths unset");
+        return false;
+      }
+    }
+    if (missing != nullptr && missingSize > 0) missing[0] = '\0';
+    return true;
+  }
   if (selectedModelVersion(paths, vocoderBackend) == ModelVersion::V2) {
     if (!fileExists(paths.v2Model)) {
       copyError(missing, missingSize, paths.v2Model);
@@ -885,6 +1353,27 @@ bool modelFilesPresentForBackend(const ModelPaths &paths, const char *vocoderBac
     }
     if (!fileExists(paths.v2Lexicon)) {
       copyError(missing, missingSize, paths.v2Lexicon);
+      return false;
+    }
+    if (missing != nullptr && missingSize > 0) {
+      missing[0] = '\0';
+    }
+    return true;
+  }
+  if (selectedModelVersion(paths, vocoderBackend) == ModelVersion::Sano) {
+    char modelPath[kResolvedSanoPathCapacity] = {};
+    char lexiconPath[kResolvedSanoPathCapacity] = {};
+    if (!resolveSanoPaths(paths, modelPath, sizeof(modelPath), lexiconPath,
+                          sizeof(lexiconPath))) {
+      copyError(missing, missingSize, "Invalid voice");
+      return false;
+    }
+    if (!fileExists(modelPath)) {
+      copyError(missing, missingSize, modelPath);
+      return false;
+    }
+    if (!fileExists(lexiconPath)) {
+      copyError(missing, missingSize, lexiconPath);
       return false;
     }
     if (missing != nullptr && missingSize > 0) {
@@ -954,6 +1443,15 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
     return result;
   }
 
+  char sanoModelPath[kResolvedSanoPathCapacity] = {};
+  char sanoLexiconPath[kResolvedSanoPathCapacity] = {};
+  if (modelVersion == ModelVersion::Sano &&
+      !resolveSanoPaths(paths, sanoModelPath, sizeof(sanoModelPath),
+                        sanoLexiconPath, sizeof(sanoLexiconPath))) {
+    copyError(result.error, sizeof(result.error), "Invalid voice");
+    return result;
+  }
+
   std::string normalizedInput;
   if (modelVersion == ModelVersion::V2) {
     normalizedInput.assign(input);
@@ -969,19 +1467,15 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
   }
 
   const unsigned long startedAt = millis();
-  ttsLog("[tts] synth start version=%s text_len=%u speaker=%d "
+  ttsLog("[tts] synth start version=%s voice=%s text_len=%u speaker=%d "
          "chunk_frames=%d\n",
-         modelVersion == ModelVersion::V2 ? "v2" : "v1",
+         modelVersionLabel(modelVersion),
+         isDefaultVoice(paths.voice) ? kDefaultVoice : paths.voice,
          static_cast<unsigned>(strlen(input)), options.speakerId,
          options.vocoderChunkFrames);
   ttsLog("[tts] build variant low_memory=%d esp_dsp_contig=%d "
          "esp_dsp_strided=%d s8_dot_simd=%d q4_unpack_simd=%d "
-         "q8_fused_block=%d q8_round=add-half-trunc q8_lanes=%d "
-         "q8_zero_state=scale-only q8_source_reuse=transpose "
-         "q8_span_cache=conv1d sparse_dot=transpose backend=%s "
-         "griffin_lim_iters=%d profile_acoustic=%d "
-         "profile_vocoder=%d acoustic_skip_postnet=%d runtime_backend=%s "
-         "runtime_gl_iters=%d packed_quant_tile=%d\n",
+         "q8_fused_block=%d q8_round=add-half-trunc q8_lanes=%d\n",
 #if defined(INFLECT_LOW_MEMORY)
          1,
 #else
@@ -992,18 +1486,30 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
          TTS_HAS_S8_DOT_SIMD,
          TTS_HAS_S8_DOT_SIMD,
          TTS_HAS_S8_DOT_SIMD,
-         kInflectQ8RoundLanes,
+         kInflectQ8RoundLanes);
+  ttsLog("[tts] packed kernels conv1d=panel32x4 convT=phase-cache "
+         "s8_mac=pair2x2 q8_max=simd-bits q8_zero_state=scale-only "
+         "q8_scale=bits-normal output=batch tile=%d\n", packedQuantTimeTile);
+  ttsLog("[tts] backend=%s griffin_lim_iters=%d profile_acoustic=%d "
+         "profile_vocoder=%d profile_detail=%d acoustic_skip_postnet=%d "
+         "runtime_backend=%s runtime_gl_iters=%d\n",
          buildVocoderBackend(),
          INFLECT_GRIFFIN_LIM_ITERS,
          INFLECT_PROFILE_ACOUSTIC_OPS,
          INFLECT_PROFILE_VOCODER_OPS,
+         INFLECT_PROFILE_VOCODER_DETAIL,
          INFLECT_ACOUSTIC_SKIP_POSTNET,
          backend,
-         griffinLimIterations,
-         packedQuantTimeTile);
+         griffinLimIterations);
   if (modelVersion == ModelVersion::V2) {
     ttsLog("[tts] v2_model=%s\n", paths.v2Model);
     ttsLog("[tts] v2_lexicon=%s\n", paths.v2Lexicon);
+  } else if (modelVersion == ModelVersion::Sano) {
+    ttsLog("[tts] sano_model=%s\n", sanoModelPath);
+    ttsLog("[tts] sano_lexicon=%s\n", sanoLexiconPath);
+  } else if (modelVersion == ModelVersion::Atom) {
+    ttsLog("[tts] atom_model=%s\n", paths.atomModel);
+    ttsLog("[tts] atom_lexicon=%s\n", paths.atomLexicon);
   } else {
     ttsLog("[tts] acoustic=%s\n", paths.acoustic);
     ttsLog("[tts] vocoder=%s\n", paths.vocoder);
@@ -1015,7 +1521,69 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
   (void)pthreadStackScope;
   configureInflectRuntime(
       packedQuantTimeTile, options.shouldCancel, options.cancelUser);
-#if defined(INFLECT_LOW_MEMORY)
+  if (modelVersion == ModelVersion::Atom) {
+    inflect::atom_reset_peak_memory();
+    inflect::AtomSynthParams params;
+    params.seed = options.atomSeed;
+    if (!isDefaultVoice(paths.voice)) {
+      const char *voices[] = {"hope", "sophia", "cassidy", "james", "jasper", "mark"};
+      bool found = false;
+      for (int index = 0; index < 6; ++index) if (strcmp(paths.voice, voices[index]) == 0) {
+        params.speaker = index; found = true; break;
+      }
+      if (!found) { copyError(result.error, sizeof(result.error), "Unknown Atom voice"); return result; }
+    }
+    ttsLog("[tts] atom_model=%s atom_lexicon=%s speaker=%d network=f32 activations=exact dsp=fast oscillator=portable fft=portable\n",
+           paths.atomModel, paths.atomLexicon, params.speaker);
+    // Setup and load timings separate startup cost from synthesis.
+    const unsigned long atomLoadStartedAt = millis();
+    ttsLog("[tts] atom setup_ms=%u\n", static_cast<unsigned>(atomLoadStartedAt - startedAt));
+    const bool cached = cachedAtom && cachedAtomModel == paths.atomModel &&
+                        cachedAtomLexicon == paths.atomLexicon;
+    if (!cached) {
+      releaseModelCache();
+      auto loaded = std::make_unique<inflect::AtomSynthesizer>();
+      if (!loaded->load(paths.atomModel, paths.atomLexicon)) {
+        copyError(result.error, sizeof(result.error), "Atom model load failed"); return result;
+      }
+      cachedAtom = std::move(loaded);
+      cachedAtomModel = paths.atomModel;
+      cachedAtomLexicon = paths.atomLexicon;
+    }
+    inflect::AtomSynthesizer *atom = cachedAtom.get();
+    ttsLog("[tts] atom load_ms=%u cached=%d\n",
+           static_cast<unsigned>(millis() - atomLoadStartedAt), cached ? 1 : 0);
+    logHeapState("after_atom_load");
+    out.setSampleRateHz(24000);
+    bool pcmOk = true;
+    const bool ok = atom->synthesize(input, params, [&](const float *samples, size_t count) {
+      if (!pcmOk) return;
+      std::array<int16_t, 512> pcm;
+      for (size_t offset = 0; offset < count; offset += pcm.size()) {
+        const size_t n = std::min(pcm.size(), count - offset);
+        for (size_t i = 0; i < n; ++i) pcm[i] = floatToPcm16(samples[offset + i]);
+        if (!out.appendMono(pcm.data(), n)) { pcmOk = false; return; }
+      }
+    });
+    const auto memory = inflect::atom_memory_stats();
+    result.elapsedMs = millis() - startedAt;
+    ttsLog("[tts] atom tracked_scratch_peak_bytes=%u elapsed_ms=%u samples=%u RTF=%.5f\n",
+        static_cast<unsigned>(memory.peak_bytes), static_cast<unsigned>(result.elapsedMs),
+        static_cast<unsigned>(out.frameCount()), out.frameCount() ? result.elapsedMs * 24.0 / out.frameCount() : 0);
+    logHeapState("after_atom_inference");
+    if (cancellationRequested()) { finishCancelled(); return result; }
+    if (!ok || !pcmOk) {
+      // Reload next time in case the failure came from a stale SD handle.
+      if (!ok) releaseModelCache();
+      out.clear(); copyError(result.error, sizeof(result.error), pcmOk ? "Atom synthesis failed" : "PCM PSRAM allocation failed");
+      return result;
+    }
+    result.ok = true; result.frames = out.frameCount(); result.sampleRateHz = 24000;
+    return result;
+  }
+  // The other models need Atom's PSRAM back.
+  releaseModelCache();
+#if defined(INFLECT_LOW_MEMORY) && (!defined(CONFIG_FREERTOS_UNICORE) || !CONFIG_FREERTOS_UNICORE)
   inflect::Synthesizer::init_backend(2);
 #else
   inflect::Synthesizer::init_backend(1);
@@ -1035,6 +1603,16 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
     ttsLog("[tts] load v2 ok elapsed_ms=%u\n",
            static_cast<unsigned>(millis() - startedAt));
     logHeapState("after_v2");
+  } else if (modelVersion == ModelVersion::Sano) {
+    ttsLog("[tts] load sano begin\n");
+    if (!synth->load_sano(sanoModelPath, sanoLexiconPath)) {
+      copyError(result.error, sizeof(result.error), "Sano model load failed");
+      ttsLog("[tts] load sano failed\n");
+      return result;
+    }
+    ttsLog("[tts] load sano ok elapsed_ms=%u rate=%d\n",
+           static_cast<unsigned>(millis() - startedAt), synth->sample_rate());
+    logHeapState("after_sano");
   } else {
     ttsLog("[tts] load acoustic begin\n");
     if (!synth->load_acoustic(paths.acoustic)) {
@@ -1078,6 +1656,7 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
   logHeapState("before_inference");
   std::vector<int16_t> chunk;
   bool pcmOk = true;
+  bool synthesisOk = true;
   size_t rawSamples = 0;
   auto appendAudio = [&](const float *samples, size_t count) {
     if (!pcmOk || samples == nullptr || count == 0) {
@@ -1108,6 +1687,10 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
     params.seed = options.v2Seed;
     params.decoder_chunk_frames = options.v2DecoderChunkFrames;
     synth->synthesize_v2_streaming(input, params, appendAudio);
+  } else if (modelVersion == ModelVersion::Sano) {
+    inflect::SanoSynthParams params;
+    params.speaking_rate = options.sanoSpeakingRate;
+    synthesisOk = synth->synthesize_sano_streaming(input, params, appendAudio);
   } else {
     inflect::SynthParams params;
     params.length_scale = options.lengthScale;
@@ -1123,6 +1706,16 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
     appendAudio(audio.data(), audio.size());
   }
   logHeapState("after_inference");
+#if INFLECT_PROFILE_VOCODER_OPS
+  ttsLog("[tts] hot_scratch internal_total=%u psram_total=%u fallbacks=%u "
+         "allocation_failures=%u largest_request=%u minimum_internal_free_observed=%u\n",
+         static_cast<unsigned>(hotScratchProfile.internalBytes.load()),
+         static_cast<unsigned>(hotScratchProfile.psramBytes.load()),
+         static_cast<unsigned>(hotScratchProfile.fallbacks.load()),
+         static_cast<unsigned>(hotScratchProfile.requiredFailures.load()),
+         static_cast<unsigned>(hotScratchProfile.largestRequest.load()),
+         static_cast<unsigned>(hotScratchProfile.minimumInternalFree.load()));
+#endif
   if (cancellationRequested()) {
     finishCancelled();
     return result;
@@ -1130,6 +1723,11 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
   if (!pcmOk) {
     out.clear();
     copyError(result.error, sizeof(result.error), "PCM PSRAM allocation failed");
+    return result;
+  }
+  if (!synthesisOk) {
+    out.clear();
+    copyError(result.error, sizeof(result.error), "Sano synthesis failed");
     return result;
   }
   if (rawSamples == 0) {
