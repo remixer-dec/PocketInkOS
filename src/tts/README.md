@@ -93,3 +93,25 @@ Measurements are from ESP32-S3 low-memory builds using the one-word `hey` test.
 
 The neural backend is the quality path. Griffin-Lim is used for lower-latency testing and does not load the vocoder model.
 The control logic was implemented in [TTS app](https://github.com/remixer-dec/PocketInkOS/blob/master/src/apps/tts_app.cpp)
+
+## Voices
+
+The device uses `default` when a model has no selectable voices. Sano voice
+packages are one speaker per model, so the root package is the `default` voice:
+
+```text
+/sdcard/tts/SanoPiperlite/model.gguf
+/sdcard/tts/SanoPiperlite/lexicon.snl
+```
+
+Additional Sano voices can be installed as complete pairs in named folders:
+
+```text
+/sdcard/tts/SanoPiperlite/<voice>/model.gguf
+/sdcard/tts/SanoPiperlite/<voice>/lexicon.snl
+```
+
+The TTS screen discovers complete pairs and uses the backend button as the voice
+selector for models without a selectable vocoder backend. V1 and fixed-voice
+models continue to use their existing settings and resolve to `default` when no
+voice is available.

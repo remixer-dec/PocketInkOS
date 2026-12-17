@@ -867,6 +867,7 @@ void configureInflectRuntime(
   config.scratch_alloc = inflectScratchAlloc;
   config.scratch_free = inflectScratchFree;
   config.trace_heap = inflectTraceHeap;
+  config.log = [](const char *line) { ttsLog("%s", line); };
 #if defined(ESP_PLATFORM)
   config.scratch_memory_info = [](inflect::ScratchMemoryKind kind,
                                   size_t *freeBytes, size_t *largestBlock) {
@@ -956,17 +957,61 @@ constexpr const char *kSanoModelFilename = "model.gguf";
 constexpr const char *kSanoLexiconFilename = "lexicon.snl";
 constexpr size_t kResolvedSanoPathCapacity = 192;
 
+void printLog(const char *text) {
+#if TTS_HAS_ROM_PRINTF
+  esp_rom_printf("%s", text);
+#else
+  Serial.print(text);
+#endif
+}
+
+// Console output blocks until sent (~100 ms per synthesis call and ~40 ms per
+// sentence), so the synthesis task's lines are held while it synthesizes and
+// printed once synthesizeToPcm returns, after its timing.
+constexpr size_t kDeferredLogBytes = 8 * 1024;
+struct DeferredLog {
+  char *text = nullptr; // kDeferredLogBytes + 1, in PSRAM
+  size_t length = 0;
+} deferredLog;
+thread_local bool deferringLog = false; // on the synthesizing task
+
+void flushDeferredLog() {
+  if (deferredLog.length == 0) return;
+  deferredLog.text[deferredLog.length] = '\0';
+  printLog(deferredLog.text);
+  deferredLog.length = 0;
+}
+
+class DeferredLogScope {
+public:
+  DeferredLogScope() {
+    if (deferredLog.text == nullptr) {
+      deferredLog.text = static_cast<char *>(psram::allocate(kDeferredLogBytes + 1));
+    }
+    deferringLog = deferredLog.text != nullptr;
+  }
+  ~DeferredLogScope() {
+    deferringLog = false;
+    flushDeferredLog();
+  }
+  DeferredLogScope(const DeferredLogScope &) = delete;
+  DeferredLogScope &operator=(const DeferredLogScope &) = delete;
+};
+
 void ttsLog(const char *format, ...) {
   char line[320];
   va_list args;
   va_start(args, format);
   vsnprintf(line, sizeof(line), format, args);
   va_end(args);
-#if TTS_HAS_ROM_PRINTF
-  esp_rom_printf("%s", line);
-#else
-  Serial.print(line);
-#endif
+  if (deferringLog) {
+    const size_t length = strlen(line);
+    if (deferredLog.length + length > kDeferredLogBytes) flushDeferredLog();
+    memcpy(deferredLog.text + deferredLog.length, line, length);
+    deferredLog.length += length;
+    return;
+  }
+  printLog(line);
 }
 
 void logHeapState(const char *label) {
@@ -1350,7 +1395,7 @@ bool modelSupportsVocoderBackend(ModelVersion version) {
 }
 
 bool modelStreamsPcm(ModelVersion version) {
-  return version == ModelVersion::Atom;
+  return version == ModelVersion::Atom || version == ModelVersion::Chotu;
 }
 
 bool modelFilesPresentForBackend(const ModelPaths &paths, const char *vocoderBackend,
@@ -1430,6 +1475,7 @@ bool modelFilesPresent(const ModelPaths &paths, char *missing,
 SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
                                 const SynthesisOptions &options,
                                 PcmBuffer &out) {
+  DeferredLogScope deferLogs;
   SynthesisResult result;
   out.clear();
 
@@ -1580,6 +1626,7 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
            static_cast<unsigned>(millis() - atomLoadStartedAt), cached ? 1 : 0);
     logHeapState("after_atom_load");
     out.setSampleRateHz(24000);
+    result.setupMs = millis() - startedAt;
     bool pcmOk = true;
     const bool ok = atom->synthesize(input, params, [&](const float *samples, size_t count) {
       if (!pcmOk) return;
@@ -1630,6 +1677,7 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
            static_cast<unsigned>(millis() - loadStartedAt), cached ? 1 : 0);
     logHeapState("after_chotu_load");
     out.setSampleRateHz(24000);
+    result.setupMs = millis() - startedAt;
     bool pcmOk = true;
     const bool ok = cachedChotu->synthesize(input, voice, [&](const float *samples, size_t count) {
       if (!pcmOk) return;

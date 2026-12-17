@@ -1,6 +1,5 @@
 #include "apps/tts_app.h"
 
-#include "sys/services/device_controls.h"
 #include "sys/services/lockscreen_guard.h"
 #include "sys/services/sd_storage.h"
 #include "ui/ui_helpers.h"
@@ -54,6 +53,7 @@ const uint32_t kTaskStackBytes = 16384;
 const UBaseType_t kTaskPriority = 1;
 const BaseType_t kTaskCore = 1;
 const bool kAutoPlaybackAfterSynthesis = true;
+const uint32_t kPlaybackRetryMs = 200;
 
 void ttsAppLog(const char *format, ...) {
   char line[192];
@@ -194,7 +194,8 @@ bool TtsApp::update() {
   // text is still being synthesized.
   if (kAutoPlaybackAfterSynthesis && state == State::Synthesizing &&
       taskRunning && !cancelRequested &&
-      tts::modelStreamsPcm(modelVersion) && pcm.frameCount() > 0) {
+      tts::modelStreamsPcm(modelVersion) && pcm.frameCount() > 0 &&
+      static_cast<int32_t>(millis() - playbackRetryAt) >= 0) {
     startPlayback();
     dirty = true;
   }
@@ -567,7 +568,10 @@ const char *TtsApp::voiceName() const {
 
 const char *TtsApp::voiceButtonLabel() const {
   const char *name = voiceName();
-  return strlen(name) <= 8 ? name : "VOICE";
+  if (strlen(name) <= 8) return name;
+  // Accent-prefixed names (Chotu's "am_michael") fit without the prefix.
+  const char *base = strrchr(name, '_');
+  return base && base[1] && strlen(base + 1) <= 8 ? base + 1 : "VOICE";
 }
 
 void TtsApp::drawKeyboard(Adafruit_GFX &gfx) {
@@ -600,20 +604,6 @@ void TtsApp::drawMain(Adafruit_GFX &gfx) {
   }
   gfx.setCursor(10, 110);
   gfx.print(meta);
-
-  if (state == State::Playing) {
-    const DeviceControlSnapshot controls = deviceControlsSnapshot();
-    if (controls.muted) {
-      snprintf(meta, sizeof(meta), "PCM %u  MUTED",
-               static_cast<unsigned>(renderer.lastPeak()));
-    } else {
-      snprintf(meta, sizeof(meta), "PCM %u  VOL %u%%",
-               static_cast<unsigned>(renderer.lastPeak()),
-               static_cast<unsigned>(controls.volume));
-    }
-    gfx.setCursor(136, 130);
-    gfx.print(meta);
-  }
 
   char parameterLabel[9];
   if (vocoderBackend == VocoderBackend::GriffinLim) {
@@ -738,6 +728,13 @@ bool TtsApp::startSynthesis() {
   setStatus("Synthesizing...");
   ttsAppLog("[tts-app] synth task create text_len=%u\n",
             static_cast<unsigned>(strlen(taskText)));
+  playbackRetryAt = millis();
+  if (tts::modelStreamsPcm(modelVersion)) {
+    leadFrames = playbackLead.frames(modelVersion, strlen(taskText), 24000);
+    ttsAppLog("[tts-app] playback lead_ms=%u rtf=%.3f ms_per_char=%.1f\n",
+              static_cast<unsigned>(leadFrames * 1000ULL / 24000),
+              playbackLead.rtf(), playbackLead.secondsPerChar() * 1000.0f);
+  }
 
   TaskHandle_t created = nullptr;
   if (xTaskCreatePinnedToCore(synthesisTaskEntry, "tts-synth", kTaskStackBytes,
@@ -762,6 +759,8 @@ bool TtsApp::startPlayback() {
   }
   stopAudio();
   playbackCursor = 0;
+  firstBurst = 0;
+  leadReached = false;
 
   AudioPlaybackStream stream;
   stream.user = this;
@@ -777,9 +776,15 @@ bool TtsApp::startPlayback() {
             static_cast<unsigned>(pcm.frameCount()),
             static_cast<unsigned>(pcm.sampleRateHz()));
   if (!renderer.begin(stream, config, error, sizeof(error))) {
+    ttsAppLog("[tts-app] playback begin failed error=\"%s\"\n", error);
+    if (taskRunning) {
+      // Mid-synthesis the kernels' internal scratch can leave no room for
+      // the playback task: retry shortly (or play once synthesis ends).
+      playbackRetryAt = millis() + kPlaybackRetryMs;
+      return true;
+    }
     state = State::Error;
     setStatus(error);
-    ttsAppLog("[tts-app] playback begin failed error=\"%s\"\n", error);
     return true;
   }
   state = State::Playing;
@@ -788,6 +793,9 @@ bool TtsApp::startPlayback() {
 }
 
 void TtsApp::finishSynthesis() {
+  if (tts::modelStreamsPcm(modelVersion)) {
+    playbackLead.learn(modelVersion, strlen(taskText), lastResult);
+  }
   if (lastResult.ok) {
     ttsAppLog("[tts-app] synth ok frames=%u rate=%u elapsed_ms=%u\n",
               static_cast<unsigned>(lastResult.frames),
@@ -863,6 +871,17 @@ size_t TtsApp::fillPlayback(void *user, int16_t *stereoFrames,
   // Read before copying: once synthesis has finished, all of its PCM is
   // already appended, so an empty copy really is the end.
   const bool producing = app->taskRunning.load();
+  if (!app->leadReached && producing) {
+    const size_t buffered = app->pcm.frameCount();
+    if (app->firstBurst == 0) {
+      app->firstBurst = buffered;
+    }
+    if (buffered == 0 || buffered < app->firstBurst + app->leadFrames) {
+      memset(stereoFrames, 0, frameCount * 2 * sizeof(int16_t));
+      return frameCount;
+    }
+  }
+  app->leadReached = true;
   const size_t frames =
       app->pcm.copyMono(app->playbackCursor, stereoFrames, frameCount);
   if (frames == 0) {

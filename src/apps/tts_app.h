@@ -1,6 +1,7 @@
 #ifndef TTS_APP_H
 #define TTS_APP_H
 
+#include "apps/tts_playback_lead.h"
 #include "sys/audio/audio_playback_renderer.h"
 #include "sys/services/touch_input.h"
 #include "tts/inflect_tts_wrapper.h"
@@ -68,6 +69,13 @@ private:
   tts::SynthesisResult lastResult;
   AudioPlaybackRenderer renderer;
   size_t playbackCursor = 0;
+  // Streaming playback plays silence until leadFrames beyond the first burst
+  // are buffered (or synthesis ends); fillPlayback owns the last two.
+  TtsPlaybackLead playbackLead;
+  size_t leadFrames = 0;
+  size_t firstBurst = 0;
+  bool leadReached = false;
+  uint32_t playbackRetryAt = 0; // millis(); a failed streaming start retries
   UiPressFeedback press;
 
   T9KeyboardComponent inputKeyboard;

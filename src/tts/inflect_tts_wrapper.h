@@ -98,6 +98,7 @@ struct SynthesisResult {
   bool ok = false;
   char error[96] = {};
   uint32_t elapsedMs = 0;
+  uint32_t setupMs = 0; // of elapsedMs, before synthesis began (model load)
   size_t frames = 0;
   uint32_t sampleRateHz = 24000;
   ModelVersion modelVersion = ModelVersion::Auto;
