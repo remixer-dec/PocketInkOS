@@ -80,7 +80,7 @@ append_inflect_symbol_define() {
 COMMON+=("-DENABLE_TTS=$TTS_APPS")
 COMMON+=("-DENABLE_EXTENDED=$EXTENDED")
 if [[ "$TTS_APPS" != "0" ]]; then
-  COMMON+=(-DINFLECT_LOW_MEMORY -include "$ROOT/src/tts/ggml_config_arduino.h" -I"$ROOT/src/tts/InflectNanoTTS/src" -I"$ROOT/src/tts/InflectNanoTTS/ggml/include" -I"$ROOT/src/tts/InflectNanoTTS/ggml/src" -I"$ROOT/src/tts/InflectNanoTTS/ggml/src/ggml-cpu")
+  COMMON+=(-DLOW_MEMORY_DEVICE -include "$ROOT/src/tts/ggml_config_arduino.h" -I"$ROOT/src/tts/InflectNanoTTS/src" -I"$ROOT/src/tts/InflectNanoTTS/ggml/include" -I"$ROOT/src/tts/InflectNanoTTS/ggml/src" -I"$ROOT/src/tts/InflectNanoTTS/ggml/src/ggml-cpu")
   append_inflect_define INFLECT_USE_ESP_DSP_CONTIG 0 INFLECT_DSP_CONTIG
   append_inflect_define INFLECT_USE_ESP_DSP_STRIDED 1 INFLECT_DSP_STRIDED
   append_inflect_define INFLECT_USE_RESBLOCK_IM2COL 1 INFLECT_RESBLOCK_IM2COL
@@ -298,7 +298,7 @@ g++ "${COMMON[@]}" "$BUILD_DIR/src_ino.cpp"
 # use the same container stubs and never require installing the Arduino IDE.
 if [[ "${INFLECT_SANO_TESTS:-0}" == "1" ]]; then
   SANO_ROOT="$ROOT/src/tts/InflectNanoTTS"
-  BUILD_DIR="$BUILD_DIR/sano-tests" INFLECT_LOW_MEMORY=1 \
+  BUILD_DIR="$BUILD_DIR/sano-tests" LOW_MEMORY_DEVICE=1 \
     bash "$SANO_ROOT/tools/build.sh"
   "$BUILD_DIR/sano-tests/test-sano-pipeline"
   g++ -std=c++17 -O2 -I"$SANO_ROOT/src" \

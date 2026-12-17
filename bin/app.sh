@@ -118,7 +118,7 @@ if [[ "$EXTENDED" != "0" ]]; then
 fi
 
 if [[ "$TTS_APPS" != "0" ]]; then
-  INFLECT_SOURCES=(
+  TTS_SOURCES=(
     "apps/tts_app.cpp"
     "tts/ggml_backend_registry_esp32.cpp"
     "tts/inflect_tts_wrapper.cpp"
@@ -162,12 +162,12 @@ if [[ "$TTS_APPS" != "0" ]]; then
     "tts/InflectNanoTTS/ggml/src/ggml-cpu/vec.cpp"
     "tts/InflectNanoTTS/ggml/src/ggml-cpu/ops.cpp"
   )
-  for rel_path in "${INFLECT_SOURCES[@]}"; do
+  for rel_path in "${TTS_SOURCES[@]}"; do
     emit_wrapper "$SKETCH_DIR/$rel_path"
   done
 fi
 COMPILE_ARGS=(arduino-cli compile --fqbn "$FQBN" --build-path "$BUILD_DIR")
-INFLECT_FLAGS=""
+TTS_FLAGS=""
 append_inflect_flag() {
   local name="$1"
   local default_value="$2"
@@ -176,7 +176,7 @@ append_inflect_flag() {
     printf '%s must be 0 or 1, got %q\n' "$name" "$value" >&2
     exit 1
   fi
-  INFLECT_FLAGS+=" -D$name=$value"
+  TTS_FLAGS+=" -D$name=$value"
   printf -v "$3" '%s' "$value"
 }
 append_inflect_int_flag() {
@@ -187,7 +187,7 @@ append_inflect_int_flag() {
     printf '%s must be a positive integer, got %q\n' "$name" "$value" >&2
     exit 1
   fi
-  INFLECT_FLAGS+=" -D$name=$value"
+  TTS_FLAGS+=" -D$name=$value"
   printf -v "$3" '%s' "$value"
 }
 append_inflect_nonnegative_int_flag() {
@@ -198,7 +198,7 @@ append_inflect_nonnegative_int_flag() {
     printf '%s must be a non-negative integer, got %q\n' "$name" "$value" >&2
     exit 1
   fi
-  INFLECT_FLAGS+=" -D$name=$value"
+  TTS_FLAGS+=" -D$name=$value"
   printf -v "$3" '%s' "$value"
 }
 append_inflect_symbol_flag() {
@@ -217,11 +217,11 @@ append_inflect_symbol_flag() {
       exit 1
       ;;
   esac
-  INFLECT_FLAGS+=" -D$name=$value"
+  TTS_FLAGS+=" -D$name=$value"
   printf -v "$4" '%s' "$value"
 }
 if [[ "$TTS_APPS" != "0" ]]; then
-  INFLECT_FLAGS="-DINFLECT_LOW_MEMORY -include $SKETCH_DIR/tts/ggml_config_arduino.h -I$SKETCH_DIR -I$SKETCH_DIR/tts/InflectNanoTTS/src -I$SKETCH_DIR/tts/InflectNanoTTS/ggml/include -I$SKETCH_DIR/tts/InflectNanoTTS/ggml/src -I$SKETCH_DIR/tts/InflectNanoTTS/ggml/src/ggml-cpu"
+  TTS_FLAGS="-DLOW_MEMORY_DEVICE -include $SKETCH_DIR/tts/ggml_config_arduino.h -I$SKETCH_DIR -I$SKETCH_DIR/tts/InflectNanoTTS/src -I$SKETCH_DIR/tts/InflectNanoTTS/ggml/include -I$SKETCH_DIR/tts/InflectNanoTTS/ggml/src -I$SKETCH_DIR/tts/InflectNanoTTS/ggml/src/ggml-cpu"
   append_inflect_flag INFLECT_USE_ESP_DSP_CONTIG 0 INFLECT_DSP_CONTIG
   append_inflect_flag INFLECT_USE_ESP_DSP_STRIDED 1 INFLECT_DSP_STRIDED
   append_inflect_flag INFLECT_USE_RESBLOCK_IM2COL 1 INFLECT_RESBLOCK_IM2COL
@@ -241,9 +241,9 @@ else
   log "Extended edition disabled; set ENABLE_EXTENDED=1 to include it"
 fi
 if [[ "$NETWORK_APPS" != "0" ]]; then
-  COMPILE_ARGS+=(--build-property "build.extra_flags=-DENABLE_NETWORK_APPS=1 -DENABLE_TTS=$TTS_APPS -DENABLE_EXTENDED=$EXTENDED $INFLECT_FLAGS")
+  COMPILE_ARGS+=(--build-property "build.extra_flags=-DENABLE_NETWORK_APPS=1 -DENABLE_TTS=$TTS_APPS -DENABLE_EXTENDED=$EXTENDED $TTS_FLAGS")
 else
-  COMPILE_ARGS+=(--build-property "build.extra_flags=-DENABLE_NETWORK_APPS=0 -DENABLE_TTS=$TTS_APPS -DENABLE_EXTENDED=$EXTENDED $INFLECT_FLAGS")
+  COMPILE_ARGS+=(--build-property "build.extra_flags=-DENABLE_NETWORK_APPS=0 -DENABLE_TTS=$TTS_APPS -DENABLE_EXTENDED=$EXTENDED $TTS_FLAGS")
 fi
 
 # NODEBUG=1: size-optimized release build. Strips symbols, enables LTO + section

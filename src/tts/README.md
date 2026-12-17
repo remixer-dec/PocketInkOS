@@ -62,7 +62,7 @@ is not installed:
 Default TTS flags are set by `bin/app.sh` and `tools/container-compile.sh`:
 
 ```text
-INFLECT_LOW_MEMORY=1
+LOW_MEMORY_DEVICE=1
 INFLECT_USE_ESP_DSP_CONTIG=0
 INFLECT_USE_ESP_DSP_STRIDED=1
 INFLECT_VOCODER_BACKEND=neural

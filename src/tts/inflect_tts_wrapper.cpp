@@ -34,8 +34,8 @@
 #include <sys/stat.h>
 #include <vector>
 
-#ifndef INFLECT_PTHREAD_STACK_BYTES
-#define INFLECT_PTHREAD_STACK_BYTES 8192
+#ifndef TTS_PTHREAD_STACK_BYTES
+#define TTS_PTHREAD_STACK_BYTES 8192
 #endif
 
 #if defined(__XTENSA__) && defined(CONFIG_IDF_TARGET_ESP32S3)
@@ -107,7 +107,7 @@ IRAM_ATTR uint32_t inflectCycles() {
 #endif
 }
 
-#if defined(INFLECT_LOW_MEMORY) && TTS_HAS_S8_DOT_SIMD && \
+#if defined(LOW_MEMORY_DEVICE) && TTS_HAS_S8_DOT_SIMD && \
     TTS_HAS_ESP_PTHREAD
 class InflectPthreadStackScope {
 public:
@@ -116,7 +116,7 @@ public:
       previous_ = esp_pthread_get_default_config();
     }
     esp_pthread_cfg_t configured = previous_;
-    configured.stack_size = std::max(configured.stack_size, size_t(INFLECT_PTHREAD_STACK_BYTES));
+    configured.stack_size = std::max(configured.stack_size, size_t(TTS_PTHREAD_STACK_BYTES));
     // All neural models use the same two-worker GGML pool. A worker must
     // not preempt the caller on its core while spinning at a graph barrier.
     configured.prio = uxTaskPriorityGet(nullptr);
@@ -217,7 +217,7 @@ void *inflectScratchAlloc(size_t bytes, inflect::ScratchMemoryKind kind) {
 
 void inflectScratchFree(void *ptr) { psram::release(ptr); }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 void inflectCooperate() {
   static thread_local uint32_t lastCooperateAt = 0;
   const uint32_t current = inflectMillis();
@@ -697,7 +697,7 @@ IRAM_ATTR void inflectDotS8ScaledBlocks32(
 #endif
 #endif
 
-#if defined(INFLECT_LOW_MEMORY) && TTS_HAS_S8_DOT_SIMD
+#if defined(LOW_MEMORY_DEVICE) && TTS_HAS_S8_DOT_SIMD
 // Four dots share eight Q registers. The loads following the first two MAC
 // pairs also cover ACCX read latency; there is no speculative end-of-row load.
 IRAM_ATTR __attribute__((always_inline)) inline void
@@ -879,7 +879,7 @@ void configureInflectRuntime(
 #endif
   config.cancelled = shouldCancel;
   config.cancellation_user = cancelUser;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
   config.cooperate = inflectCooperate;
 #if TTS_HAS_S8_DOT_SIMD
   config.dot_s8_blocks_32 = inflectDotS8Blocks32;
@@ -1544,7 +1544,7 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
   ttsLog("[tts] build variant low_memory=%d esp_dsp_contig=%d "
          "esp_dsp_strided=%d s8_dot_simd=%d q4_unpack_simd=%d "
          "q8_fused_block=%d q8_round=add-half-trunc q8_lanes=%d\n",
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
          1,
 #else
          0,
@@ -1703,7 +1703,7 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
   }
   // The other models need the cached models' PSRAM back.
   releaseModelCache();
-#if defined(INFLECT_LOW_MEMORY) && (!defined(CONFIG_FREERTOS_UNICORE) || !CONFIG_FREERTOS_UNICORE)
+#if defined(LOW_MEMORY_DEVICE) && (!defined(CONFIG_FREERTOS_UNICORE) || !CONFIG_FREERTOS_UNICORE)
   inflect::Synthesizer::init_backend(2);
 #else
   inflect::Synthesizer::init_backend(1);
