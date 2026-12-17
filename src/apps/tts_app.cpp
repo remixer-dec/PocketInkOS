@@ -474,11 +474,12 @@ void TtsApp::toggleModelVersion() {
     modelVersion = tts::ModelVersion::Sano;
   } else if (modelVersion == tts::ModelVersion::Sano) {
     modelVersion = tts::ModelVersion::Atom;
+  } else if (modelVersion == tts::ModelVersion::Atom) {
+    modelVersion = tts::ModelVersion::Chotu;
   } else {
     modelVersion = tts::ModelVersion::V1;
   }
-  if (modelVersion == tts::ModelVersion::V2 ||
-      modelVersion == tts::ModelVersion::Sano || modelVersion == tts::ModelVersion::Atom) {
+  if (modelVersion != tts::ModelVersion::V1) {
     vocoderBackend = VocoderBackend::Neural;
   }
   refreshVoiceCatalog();
@@ -502,6 +503,8 @@ const char *TtsApp::modelVersionName() const {
     return "SANO";
   case tts::ModelVersion::Atom:
     return "ATOM";
+  case tts::ModelVersion::Chotu:
+    return "CHOTU";
   case tts::ModelVersion::Auto:
     return "AUTO";
   }

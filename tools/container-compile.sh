@@ -265,6 +265,8 @@ if [[ "$TTS_APPS" != "0" ]]; then
     "$ROOT/src/tts/InflectNanoTTS/src/atom_dsp.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/atom_dsp_fast.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/atom_dsp_kernels.c" \
+    "$ROOT/src/tts/InflectNanoTTS/src/chotu_model.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/chotu_synthesizer.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/synthesizer.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/griffin_lim_vocoder.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/model_loader.cpp" \

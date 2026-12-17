@@ -129,6 +129,8 @@ if [[ "$TTS_APPS" != "0" ]]; then
     "tts/InflectNanoTTS/src/atom_dsp.cpp"
     "tts/InflectNanoTTS/src/atom_dsp_fast.cpp"
     "tts/InflectNanoTTS/src/atom_dsp_kernels.c"
+    "tts/InflectNanoTTS/src/chotu_model.cpp"
+    "tts/InflectNanoTTS/src/chotu_synthesizer.cpp"
     "tts/InflectNanoTTS/src/synthesizer.cpp"
     "tts/InflectNanoTTS/src/griffin_lim_vocoder.cpp"
     "tts/InflectNanoTTS/src/model_loader.cpp"

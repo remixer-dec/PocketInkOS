@@ -4,6 +4,7 @@
 #include "inflect-nano.h"
 #include "vocoder_quant_math.h"
 #include "atom_synthesizer.h"
+#include "chotu_synthesizer.h"
 #include "sys/psram_allocator.h"
 
 #include <Arduino.h>
@@ -914,6 +915,8 @@ const char *modelVersionLabel(ModelVersion version) {
     return "sano";
   case ModelVersion::Atom:
     return "atom-v3";
+  case ModelVersion::Chotu:
+    return "chotu-v0.3";
   case ModelVersion::Auto:
     return "auto";
   }
@@ -944,6 +947,10 @@ constexpr const char *kSanoLexiconPath =
 constexpr const char *kSanoDirectory = "/sdcard/tts/SanoPiperlite";
 constexpr const char *kAtomModelPath = "/sdcard/tts/InflectAtomV3/model.gguf";
 constexpr const char *kAtomLexiconPath = "/sdcard/tts/InflectAtomV3/lexicon.alx";
+constexpr const char *kChotuModelPath = "/sdcard/tts/ChotuV03/model.gguf";
+constexpr const char *kChotuLexiconPath = "/sdcard/tts/ChotuV03/lexicon.alx";
+constexpr const char *kChotuVoices[] = {"af_heart", "af_bella", "af_nicole", "am_adam",
+                                        "am_fenrir", "am_michael", "bf_emma", "bm_lewis"};
 constexpr const char *kDefaultVoice = "default";
 constexpr const char *kSanoModelFilename = "model.gguf";
 constexpr const char *kSanoLexiconFilename = "lexicon.snl";
@@ -1136,6 +1143,9 @@ ModelVersion selectedModelVersion(const ModelPaths &paths,
   if (fileExists(paths.atomModel) && fileExists(paths.atomLexicon)) {
     return ModelVersion::Atom;
   }
+  if (fileExists(paths.chotuModel) && fileExists(paths.chotuLexicon)) {
+    return ModelVersion::Chotu;
+  }
   if (fileExists(paths.v2Model) || fileExists(paths.v2Lexicon)) {
     return ModelVersion::V2;
   }
@@ -1174,10 +1184,12 @@ void logFloatAudioStats(const char *label, const std::vector<float> &audio) {
          label, minValue, maxValue, peak, rms);
 }
 
-// Atom keeps its weights (about 0.7 MB of PSRAM) and lexicon handle between
-// utterances, which saves the SD read on every tap after the first.
+// Atom and Chotu keep their weights (about 0.7 MB and 3.4 MB of PSRAM) and
+// lexicon handle between utterances, which saves the SD read on every tap
+// after the first. At most one of them is cached at a time.
 std::unique_ptr<inflect::AtomSynthesizer> cachedAtom;
-std::string cachedAtomModel, cachedAtomLexicon;
+std::unique_ptr<inflect::ChotuSynthesizer> cachedChotu;
+std::string cachedModelPath, cachedLexiconPath;
 
 } // namespace
 
@@ -1256,8 +1268,9 @@ void PcmBuffer::clear() {
 
 void releaseModelCache() {
   cachedAtom.reset();
-  cachedAtomModel.clear();
-  cachedAtomLexicon.clear();
+  cachedChotu.reset();
+  cachedModelPath.clear();
+  cachedLexiconPath.clear();
 }
 
 bool defaultModelPaths(ModelPaths &paths) {
@@ -1276,6 +1289,8 @@ bool defaultModelPaths(ModelPaths &paths) {
   paths.sanoDirectory = kSanoDirectory;
   paths.atomModel = kAtomModelPath;
   paths.atomLexicon = kAtomLexiconPath;
+  paths.chotuModel = kChotuModelPath;
+  paths.chotuLexicon = kChotuLexiconPath;
   paths.voice = kDefaultVoice;
   paths.version = ModelVersion::Auto;
   return true;
@@ -1285,6 +1300,10 @@ bool listAvailableVoices(const ModelPaths &paths, VoiceCatalog &catalog) {
   catalog = VoiceCatalog();
   if (paths.version == ModelVersion::Atom) {
     for (const char *voice : {"hope", "sophia", "cassidy", "james", "jasper", "mark"}) addVoice(catalog, voice);
+    return true;
+  }
+  if (paths.version == ModelVersion::Chotu) {
+    for (const char *voice : kChotuVoices) addVoice(catalog, voice);
     return true;
   }
   addVoice(catalog, kDefaultVoice);
@@ -1336,10 +1355,13 @@ bool modelStreamsPcm(ModelVersion version) {
 
 bool modelFilesPresentForBackend(const ModelPaths &paths, const char *vocoderBackend,
                                  char *missing, size_t missingSize) {
-  if (selectedModelVersion(paths, vocoderBackend) == ModelVersion::Atom) {
-    for (const char *path : {paths.atomModel, paths.atomLexicon}) {
+  const ModelVersion selected = selectedModelVersion(paths, vocoderBackend);
+  if (selected == ModelVersion::Atom || selected == ModelVersion::Chotu) {
+    const bool atom = selected == ModelVersion::Atom;
+    for (const char *path : {atom ? paths.atomModel : paths.chotuModel,
+                             atom ? paths.atomLexicon : paths.chotuLexicon}) {
       if (!fileExists(path)) {
-        copyError(missing, missingSize, path != nullptr ? path : "Atom paths unset");
+        copyError(missing, missingSize, path != nullptr ? path : "model paths unset");
         return false;
       }
     }
@@ -1510,6 +1532,9 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
   } else if (modelVersion == ModelVersion::Atom) {
     ttsLog("[tts] atom_model=%s\n", paths.atomModel);
     ttsLog("[tts] atom_lexicon=%s\n", paths.atomLexicon);
+  } else if (modelVersion == ModelVersion::Chotu) {
+    ttsLog("[tts] chotu_model=%s\n", paths.chotuModel);
+    ttsLog("[tts] chotu_lexicon=%s\n", paths.chotuLexicon);
   } else {
     ttsLog("[tts] acoustic=%s\n", paths.acoustic);
     ttsLog("[tts] vocoder=%s\n", paths.vocoder);
@@ -1538,8 +1563,8 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
     // Setup and load timings separate startup cost from synthesis.
     const unsigned long atomLoadStartedAt = millis();
     ttsLog("[tts] atom setup_ms=%u\n", static_cast<unsigned>(atomLoadStartedAt - startedAt));
-    const bool cached = cachedAtom && cachedAtomModel == paths.atomModel &&
-                        cachedAtomLexicon == paths.atomLexicon;
+    const bool cached = cachedAtom && cachedModelPath == paths.atomModel &&
+                        cachedLexiconPath == paths.atomLexicon;
     if (!cached) {
       releaseModelCache();
       auto loaded = std::make_unique<inflect::AtomSynthesizer>();
@@ -1547,8 +1572,8 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
         copyError(result.error, sizeof(result.error), "Atom model load failed"); return result;
       }
       cachedAtom = std::move(loaded);
-      cachedAtomModel = paths.atomModel;
-      cachedAtomLexicon = paths.atomLexicon;
+      cachedModelPath = paths.atomModel;
+      cachedLexiconPath = paths.atomLexicon;
     }
     inflect::AtomSynthesizer *atom = cachedAtom.get();
     ttsLog("[tts] atom load_ms=%u cached=%d\n",
@@ -1581,7 +1606,54 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
     result.ok = true; result.frames = out.frameCount(); result.sampleRateHz = 24000;
     return result;
   }
-  // The other models need Atom's PSRAM back.
+  if (modelVersion == ModelVersion::Chotu) {
+    int voice = 0;
+    if (!isDefaultVoice(paths.voice)) {
+      voice = -1;
+      for (int index = 0; index < 8; ++index) if (strcmp(paths.voice, kChotuVoices[index]) == 0) voice = index;
+      if (voice < 0) { copyError(result.error, sizeof(result.error), "Unknown Chotu voice"); return result; }
+    }
+    const unsigned long loadStartedAt = millis();
+    const bool cached = cachedChotu && cachedModelPath == paths.chotuModel &&
+                        cachedLexiconPath == paths.chotuLexicon;
+    if (!cached) {
+      releaseModelCache();
+      auto loaded = std::make_unique<inflect::ChotuSynthesizer>();
+      if (!loaded->load(paths.chotuModel, paths.chotuLexicon)) {
+        copyError(result.error, sizeof(result.error), "Chotu model load failed"); return result;
+      }
+      cachedChotu = std::move(loaded);
+      cachedModelPath = paths.chotuModel;
+      cachedLexiconPath = paths.chotuLexicon;
+    }
+    ttsLog("[tts] chotu voice=%s load_ms=%u cached=%d\n", kChotuVoices[voice],
+           static_cast<unsigned>(millis() - loadStartedAt), cached ? 1 : 0);
+    logHeapState("after_chotu_load");
+    out.setSampleRateHz(24000);
+    bool pcmOk = true;
+    const bool ok = cachedChotu->synthesize(input, voice, [&](const float *samples, size_t count) {
+      if (!pcmOk) return;
+      std::array<int16_t, 512> pcm;
+      for (size_t offset = 0; offset < count; offset += pcm.size()) {
+        const size_t n = std::min(pcm.size(), count - offset);
+        for (size_t i = 0; i < n; ++i) pcm[i] = floatToPcm16(samples[offset + i]);
+        if (!out.appendMono(pcm.data(), n)) { pcmOk = false; return; }
+      }
+    });
+    result.elapsedMs = millis() - startedAt;
+    ttsLog("[tts] chotu elapsed_ms=%u samples=%u RTF=%.5f\n", static_cast<unsigned>(result.elapsedMs),
+           static_cast<unsigned>(out.frameCount()), out.frameCount() ? result.elapsedMs * 24.0 / out.frameCount() : 0);
+    logHeapState("after_chotu_inference");
+    if (cancellationRequested()) { finishCancelled(); return result; }
+    if (!ok || !pcmOk) {
+      if (!ok) releaseModelCache();
+      out.clear(); copyError(result.error, sizeof(result.error), pcmOk ? "Chotu synthesis failed" : "PCM PSRAM allocation failed");
+      return result;
+    }
+    result.ok = true; result.frames = out.frameCount(); result.sampleRateHz = 24000;
+    return result;
+  }
+  // The other models need the cached models' PSRAM back.
   releaseModelCache();
 #if defined(INFLECT_LOW_MEMORY) && (!defined(CONFIG_FREERTOS_UNICORE) || !CONFIG_FREERTOS_UNICORE)
   inflect::Synthesizer::init_backend(2);

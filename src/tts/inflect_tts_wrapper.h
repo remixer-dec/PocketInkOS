@@ -17,6 +17,7 @@ enum class ModelVersion : uint8_t {
   V2,
   Sano,
   Atom,
+  Chotu,
 };
 
 struct VoiceInfo {
@@ -39,6 +40,8 @@ struct ModelPaths {
   const char *sanoDirectory = nullptr;
   const char *atomModel = nullptr;
   const char *atomLexicon = nullptr;
+  const char *chotuModel = nullptr;
+  const char *chotuLexicon = nullptr;
   const char *voice = "default";
   ModelVersion version = ModelVersion::Auto;
 };
@@ -101,7 +104,7 @@ struct SynthesisResult {
 };
 
 bool defaultModelPaths(ModelPaths &paths);
-// Frees models kept loaded between utterances (currently Atom).
+// Frees models kept loaded between utterances (Atom, Chotu).
 void releaseModelCache();
 bool listAvailableVoices(const ModelPaths &paths, VoiceCatalog &catalog);
 bool modelSupportsVocoderBackend(ModelVersion version);
