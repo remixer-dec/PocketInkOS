@@ -42,15 +42,6 @@
 #define INFLECT_PROFILE_VOCODER_DETAIL 0
 #endif
 
-// Sano only: bounded PSRAM cache for exact residual outputs shared by windows.
-// Set INFLECT_SANO_CHUNK_REUSE=0 for an A/B comparison without the cache.
-#ifndef INFLECT_SANO_CHUNK_REUSE
-#define INFLECT_SANO_CHUNK_REUSE 1
-#endif
-#ifndef INFLECT_SANO_CHUNK_CACHE_BYTES
-#define INFLECT_SANO_CHUNK_CACHE_BYTES (256 * 1024)
-#endif
-
 #ifndef INFLECT_ACOUSTIC_SKIP_POSTNET
 #define INFLECT_ACOUSTIC_SKIP_POSTNET 0
 #endif

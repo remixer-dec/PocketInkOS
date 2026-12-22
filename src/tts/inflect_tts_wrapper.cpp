@@ -5,6 +5,8 @@
 #include "vocoder_quant_math.h"
 #include "atom_synthesizer.h"
 #include "chotu_synthesizer.h"
+#include "model_discovery.h"
+#include "psram_vector.h"
 #include "sys/psram_allocator.h"
 
 #include <Arduino.h>
@@ -27,11 +29,11 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <dirent.h>
 #include <memory>
+#include <new>
 #include <string>
-#include <sys/stat.h>
 #include <vector>
 
 #ifndef TTS_PTHREAD_STACK_BYTES
@@ -855,6 +857,7 @@ void inflectTraceHeap(const char *label) {
 
 void configureInflectRuntime(
     int packedQuantTimeTile,
+    bool sanoWeightCache,
     bool (*shouldCancel)(void *),
     void *cancelUser) {
 #if INFLECT_PROFILE_VOCODER_OPS
@@ -868,15 +871,7 @@ void configureInflectRuntime(
   config.scratch_free = inflectScratchFree;
   config.trace_heap = inflectTraceHeap;
   config.log = [](const char *line) { ttsLog("%s", line); };
-#if defined(ESP_PLATFORM)
-  config.scratch_memory_info = [](inflect::ScratchMemoryKind kind,
-                                  size_t *freeBytes, size_t *largestBlock) {
-    if (kind != inflect::ScratchMemoryKind::Psram) return false;
-    *freeBytes = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    *largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    return true;
-  };
-#endif
+  if (!sanoWeightCache) config.q4_weight_cache_bytes = 0;
   config.cancelled = shouldCancel;
   config.cancellation_user = cancelUser;
 #if defined(LOW_MEMORY_DEVICE)
@@ -928,34 +923,11 @@ bool isGriffinLimBackend(const char *backend) {
   return strcmp(backend != nullptr ? backend : "", "griffin_lim") == 0;
 }
 
-constexpr const char *kAcousticPath =
-    "/sdcard/tts/InflectV1/acoustic/inflect_acoustic_q4_0_E.gguf";
-constexpr const char *kVocoderPath =
-    "/sdcard/tts/InflectV1/vocoder/inflect_vocoder_q4_0_E.gguf";
-constexpr const char *kCmuDictPath = "/sdcard/tts/InflectV1/cmudict.bin";
-constexpr const char *kV2ModelPath =
-    "/sdcard/tts/InflectV2/inflect_nano_v2_q4_0.gguf";
-constexpr const char *kV2MicroModelPath =
-    "/sdcard/tts/InflectV2/inflect_micro_v2_q4_0.gguf";
-constexpr const char *kV2GenericModelPath =
-    "/sdcard/tts/InflectV2/model.gguf";
-constexpr const char *kV2LexiconPath =
-    "/sdcard/tts/InflectV2/lexicon.bin";
-constexpr const char *kSanoModelPath =
-    "/sdcard/tts/SanoPiperlite/model.gguf";
-constexpr const char *kSanoLexiconPath =
-    "/sdcard/tts/SanoPiperlite/lexicon.snl";
-constexpr const char *kSanoDirectory = "/sdcard/tts/SanoPiperlite";
-constexpr const char *kAtomModelPath = "/sdcard/tts/InflectAtomV3/model.gguf";
-constexpr const char *kAtomLexiconPath = "/sdcard/tts/InflectAtomV3/lexicon.alx";
-constexpr const char *kChotuModelPath = "/sdcard/tts/ChotuV03/model.gguf";
-constexpr const char *kChotuLexiconPath = "/sdcard/tts/ChotuV03/lexicon.alx";
+constexpr const char *kModelRoot = "/sdcard/tts";
+constexpr const char *kAtomVoices[] = {"hope", "sophia", "cassidy", "james", "jasper", "mark"};
 constexpr const char *kChotuVoices[] = {"af_heart", "af_bella", "af_nicole", "am_adam",
                                         "am_fenrir", "am_michael", "bf_emma", "bm_lewis"};
 constexpr const char *kDefaultVoice = "default";
-constexpr const char *kSanoModelFilename = "model.gguf";
-constexpr const char *kSanoLexiconFilename = "lexicon.snl";
-constexpr size_t kResolvedSanoPathCapacity = 192;
 
 void printLog(const char *text) {
 #if TTS_HAS_ROM_PRINTF
@@ -982,9 +954,13 @@ void flushDeferredLog() {
   deferredLog.length = 0;
 }
 
+std::atomic<void (*)(const char *, void *)> logSink{nullptr};
+void *logSinkUser = nullptr;
+
 class DeferredLogScope {
 public:
   DeferredLogScope() {
+    if (logSink.load() != nullptr) return; // nothing reaches the console
     if (deferredLog.text == nullptr) {
       deferredLog.text = static_cast<char *>(psram::allocate(kDeferredLogBytes + 1));
     }
@@ -1004,6 +980,10 @@ void ttsLog(const char *format, ...) {
   va_start(args, format);
   vsnprintf(line, sizeof(line), format, args);
   va_end(args);
+  if (auto sink = logSink.load()) {
+    sink(line, logSinkUser);
+    return;
+  }
   if (deferringLog) {
     const size_t length = strlen(line);
     if (deferredLog.length + length > kDeferredLogBytes) flushDeferredLog();
@@ -1045,14 +1025,6 @@ void copyError(char *out, size_t outSize, const char *message) {
   out[outSize - 1] = '\0';
 }
 
-bool fileExists(const char *path) {
-  if (path == nullptr || path[0] == '\0') {
-    return false;
-  }
-  struct stat st;
-  return stat(path, &st) == 0 && S_ISREG(st.st_mode);
-}
-
 bool isSafeVoiceId(const char *voice) {
   if (voice == nullptr || voice[0] == '\0' ||
       strcmp(voice, ".") == 0 || strcmp(voice, "..") == 0) {
@@ -1074,39 +1046,8 @@ bool isDefaultVoice(const char *voice) {
          strcmp(voice, kDefaultVoice) == 0;
 }
 
-bool copyPath(char *out, size_t outSize, const char *path) {
-  if (out == nullptr || outSize == 0 || path == nullptr) {
-    return false;
-  }
-  const int written = snprintf(out, outSize, "%s", path);
-  return written >= 0 && static_cast<size_t>(written) < outSize;
-}
-
-bool resolveSanoPaths(const ModelPaths &paths, char *modelPath,
-                      size_t modelPathSize, char *lexiconPath,
-                      size_t lexiconPathSize) {
-  if (isDefaultVoice(paths.voice)) {
-    return copyPath(modelPath, modelPathSize, paths.sanoModel) &&
-           copyPath(lexiconPath, lexiconPathSize, paths.sanoLexicon);
-  }
-  if (!isSafeVoiceId(paths.voice)) {
-    return false;
-  }
-  const char *directory = paths.sanoDirectory != nullptr
-                              ? paths.sanoDirectory
-                              : kSanoDirectory;
-  const int modelWritten = snprintf(modelPath, modelPathSize, "%s/%s/%s",
-                                    directory, paths.voice,
-                                    kSanoModelFilename);
-  const int lexiconWritten = snprintf(
-      lexiconPath, lexiconPathSize, "%s/%s/%s", directory, paths.voice,
-      kSanoLexiconFilename);
-  return modelWritten >= 0 && lexiconWritten >= 0 &&
-         static_cast<size_t>(modelWritten) < modelPathSize &&
-         static_cast<size_t>(lexiconWritten) < lexiconPathSize;
-}
-
-void addVoice(VoiceCatalog &catalog, const char *voice) {
+void addVoice(VoiceCatalog &catalog, const char *voice, const char *graph = "",
+              uint32_t parameters = 0) {
   if (catalog.count >= kMaxVoiceCount || !isSafeVoiceId(voice)) {
     return;
   }
@@ -1120,38 +1061,9 @@ void addVoice(VoiceCatalog &catalog, const char *voice) {
   }
   strncpy(catalog.entries[catalog.count].id, voice, kVoiceIdCapacity - 1);
   catalog.entries[catalog.count].id[kVoiceIdCapacity - 1] = '\0';
+  snprintf(catalog.entries[catalog.count].graph, sizeof(VoiceInfo::graph), "%s", graph);
+  catalog.entries[catalog.count].parameters = parameters;
   ++catalog.count;
-}
-
-void sortVoices(VoiceCatalog &catalog) {
-  std::sort(catalog.entries, catalog.entries + catalog.count,
-            [](const VoiceInfo &left, const VoiceInfo &right) {
-              const bool leftDefault = strcmp(left.id, kDefaultVoice) == 0;
-              const bool rightDefault = strcmp(right.id, kDefaultVoice) == 0;
-              if (leftDefault != rightDefault) {
-                return leftDefault;
-              }
-              return strcmp(left.id, right.id) < 0;
-            });
-}
-
-bool v1FilesPresentForBackend(const ModelPaths &paths,
-                              const char *vocoderBackend) {
-  return fileExists(paths.acoustic) &&
-         (isGriffinLimBackend(vocoderBackend) || fileExists(paths.vocoder)) &&
-         fileExists(paths.cmudict);
-}
-
-bool v2FilesPresent(const ModelPaths &paths) {
-  return fileExists(paths.v2Model) && fileExists(paths.v2Lexicon);
-}
-
-bool sanoFilesPresent(const ModelPaths &paths) {
-  char modelPath[kResolvedSanoPathCapacity] = {};
-  char lexiconPath[kResolvedSanoPathCapacity] = {};
-  return resolveSanoPaths(paths, modelPath, sizeof(modelPath), lexiconPath,
-                          sizeof(lexiconPath)) &&
-         fileExists(modelPath) && fileExists(lexiconPath);
 }
 
 bool hasTerminalPunctuation(const std::string &text) {
@@ -1171,34 +1083,139 @@ bool hasTerminalPunctuation(const std::string &text) {
   }
 }
 
-ModelVersion selectedModelVersion(const ModelPaths &paths,
-                                  const char *vocoderBackend) {
-  if (paths.version != ModelVersion::Auto) {
-    return paths.version;
-  }
-  if (v2FilesPresent(paths)) {
-    return ModelVersion::V2;
-  }
-  if (v1FilesPresentForBackend(paths, vocoderBackend)) {
+ModelVersion versionOf(inflect::ModelFamily family) {
+  switch (family) {
+  case inflect::ModelFamily::V1:
     return ModelVersion::V1;
-  }
-  if (sanoFilesPresent(paths)) {
+  case inflect::ModelFamily::V2:
+    return ModelVersion::V2;
+  case inflect::ModelFamily::Sano:
     return ModelVersion::Sano;
-  }
-  if (fileExists(paths.atomModel) && fileExists(paths.atomLexicon)) {
+  case inflect::ModelFamily::Atom:
     return ModelVersion::Atom;
-  }
-  if (fileExists(paths.chotuModel) && fileExists(paths.chotuLexicon)) {
+  case inflect::ModelFamily::Chotu:
     return ModelVersion::Chotu;
   }
-  if (fileExists(paths.v2Model) || fileExists(paths.v2Lexicon)) {
-    return ModelVersion::V2;
+  return ModelVersion::Auto;
+}
+
+bool hasSpeakers(ModelVersion version) {
+  return version == ModelVersion::Atom || version == ModelVersion::Chotu;
+}
+
+bool modelComplete(const inflect::FoundModel &model, const char *vocoderBackend) {
+  return !model.lexicon.empty() &&
+         (model.family != inflect::ModelFamily::V1 ||
+          isGriffinLimBackend(vocoderBackend) || !model.vocoder.empty());
+}
+
+// Models are found by walking paths.root (inflect::find_models). Auto takes
+// the first family with a complete model in the order V2, V1, Sano, Atom,
+// Chotu, else the first with any model. Atom and Chotu voices are speakers of
+// their first model; in the other families each model is a voice, the first
+// being the default.
+struct ResolvedModel {
+  ModelVersion version = ModelVersion::Auto;
+  std::vector<inflect::FoundModel> models; // of version
+  int selected = -1;                       // the voice's model
+};
+
+// The last walk of the card, which opens every GGUF on it (~1 s for 18 files).
+// Listing voices walks again; synthesis reuses it. Kept as NUL-separated
+// fields in one PSRAM block: as strings, a full card took ~10 KB of internal RAM.
+std::mutex foundModelsLock;
+inflect::PsramVector<char> foundModels;
+std::string foundModelsRoot;
+
+void packModels(const std::vector<inflect::FoundModel> &models, inflect::PsramVector<char> &out) {
+  out.clear();
+  for (const inflect::FoundModel &model : models) {
+    const std::string family = std::to_string(static_cast<int>(model.family));
+    const std::string parameters = std::to_string(model.parameters);
+    for (const std::string *field : {&family, &model.id, &model.model, &model.lexicon,
+                                     &model.vocoder, &model.graph, &parameters}) {
+      out.insert(out.end(), field->c_str(), field->c_str() + field->size() + 1);
+    }
   }
-  if (fileExists(paths.sanoModel) || fileExists(paths.sanoLexicon)) {
-    return ModelVersion::Sano;
+  out.shrink_to_fit();
+}
+
+std::vector<inflect::FoundModel> unpackModels(const inflect::PsramVector<char> &packed) {
+  std::vector<inflect::FoundModel> models;
+  const char *at = packed.data(), *end = at + packed.size();
+  const auto next = [&at]() {
+    std::string field(at);
+    at += field.size() + 1;
+    return field;
+  };
+  while (at < end) {
+    inflect::FoundModel model;
+    model.family = static_cast<inflect::ModelFamily>(atoi(next().c_str()));
+    model.id = next();
+    model.model = next();
+    model.lexicon = next();
+    model.vocoder = next();
+    model.graph = next();
+    model.parameters = strtoul(next().c_str(), nullptr, 10);
+    models.push_back(std::move(model));
   }
-  if (fileExists(paths.atomModel) || fileExists(paths.atomLexicon)) return ModelVersion::Atom;
-  return ModelVersion::V1;
+  return models;
+}
+
+std::vector<inflect::FoundModel> findModels(const char *root, bool rescan) {
+  std::lock_guard<std::mutex> guard(foundModelsLock);
+  if (rescan || foundModels.empty() || foundModelsRoot != root) {
+    packModels(inflect::find_models(root), foundModels);
+    foundModelsRoot = root;
+  }
+  return unpackModels(foundModels);
+}
+
+ResolvedModel resolveModel(const ModelPaths &paths, const char *vocoderBackend,
+                           bool rescan = false) {
+  ResolvedModel resolved;
+  std::vector<inflect::FoundModel> found =
+      findModels(paths.root != nullptr ? paths.root : kModelRoot, rescan);
+  resolved.version = paths.version;
+  for (bool complete : {true, false}) {
+    for (ModelVersion version : {ModelVersion::V2, ModelVersion::V1, ModelVersion::Sano,
+                                 ModelVersion::Atom, ModelVersion::Chotu}) {
+      for (const inflect::FoundModel &model : found) {
+        if (resolved.version == ModelVersion::Auto && versionOf(model.family) == version &&
+            (!complete || modelComplete(model, vocoderBackend))) {
+          resolved.version = version;
+        }
+      }
+    }
+  }
+  if (resolved.version == ModelVersion::Auto) resolved.version = ModelVersion::V1;
+  for (inflect::FoundModel &model : found) {
+    if (versionOf(model.family) != resolved.version) continue;
+    if (resolved.selected < 0 && (hasSpeakers(resolved.version) || isDefaultVoice(paths.voice) ||
+                                  model.id == paths.voice)) {
+      resolved.selected = static_cast<int>(resolved.models.size());
+    }
+    resolved.models.push_back(std::move(model));
+  }
+  return resolved;
+}
+
+// Names what the resolved model lacks in missing; true when nothing.
+bool resolvedModelComplete(const ResolvedModel &resolved, const char *vocoderBackend,
+                           char *missing, size_t missingSize) {
+  const char *label = modelVersionLabel(resolved.version);
+  if (resolved.selected < 0) {
+    snprintf(missing, missingSize, resolved.models.empty() ? "%s model" : "%s voice", label);
+    return false;
+  }
+  const inflect::FoundModel &model = resolved.models[resolved.selected];
+  if (!modelComplete(model, vocoderBackend)) {
+    snprintf(missing, missingSize, "%s for %s", model.lexicon.empty() ? "lexicon" : "vocoder",
+             model.id.c_str());
+    return false;
+  }
+  if (missingSize > 0) missing[0] = '\0';
+  return true;
 }
 
 int16_t floatToPcm16(float sample) {
@@ -1240,75 +1257,75 @@ std::string cachedModelPath, cachedLexiconPath;
 
 PcmBuffer::~PcmBuffer() { clear(); }
 
-bool PcmBuffer::reserve(size_t nextCapacity) {
-  if (nextCapacity <= capacity) {
-    return true;
-  }
-  size_t grown = capacity == 0 ? 8192 : capacity;
-  while (grown < nextCapacity) {
-    grown *= 2;
-  }
-
-  int16_t *next =
-      static_cast<int16_t *>(psram::allocate(grown * sizeof(int16_t)));
-  if (next == nullptr) {
-    ttsLog("[tts] psram pcm alloc failed frames=%u bytes=%u\n",
-           static_cast<unsigned>(grown),
-           static_cast<unsigned>(grown * sizeof(int16_t)));
-    return false;
-  }
-  // Readers only touch the old buffer under the lock, so copying it first
-  // keeps the lock to a pointer swap.
-  if (pcm != nullptr && frames > 0) {
-    memcpy(next, pcm, frames * sizeof(int16_t));
-  }
-  int16_t *previous = nullptr;
-  {
-    std::lock_guard<std::mutex> guard(lock);
-    previous = pcm;
-    pcm = next;
-  }
-  psram::release(previous);
-  capacity = grown;
-  ttsLog("[tts] pcm capacity frames=%u bytes=%u\n",
-         static_cast<unsigned>(capacity),
-         static_cast<unsigned>(capacity * sizeof(int16_t)));
-  return true;
-}
-
 bool PcmBuffer::appendMono(const int16_t *samples, size_t count) {
   if (count == 0) {
     return true;
   }
-  if (samples == nullptr || !reserve(frames + count)) {
+  if (samples == nullptr) {
     return false;
   }
-  // Samples are written before the count publishes them to readers.
-  memcpy(pcm + frames, samples, count * sizeof(int16_t));
-  frames += count;
+  size_t written = frames;
+  if (written == 0) {
+    const uint32_t now = millis();
+    firstFrameAt = now != 0 ? now : 1;
+  }
+  while (count > 0) {
+    if (written == chunks.size() * kChunkFrames) {
+      int16_t *chunk = static_cast<int16_t *>(
+          psram::allocate(kChunkFrames * sizeof(int16_t)));
+      if (chunk == nullptr) {
+        ttsLog("[tts] psram pcm alloc failed frames=%u\n",
+               static_cast<unsigned>(written));
+        return false;
+      }
+      std::lock_guard<std::mutex> guard(lock);
+      chunks.push_back(chunk);
+    }
+    const size_t at = written % kChunkFrames;
+    const size_t take = std::min(count, kChunkFrames - at);
+    // Samples are written before the count publishes them to readers.
+    memcpy(chunks.back() + at, samples, take * sizeof(int16_t));
+    samples += take;
+    count -= take;
+    written += take;
+    frames = written;
+  }
   return true;
 }
 
 size_t PcmBuffer::copyMono(size_t offset, int16_t *dst, size_t count) const {
   std::lock_guard<std::mutex> guard(lock);
   const size_t available = frames.load();
-  if (pcm == nullptr || offset >= available) {
+  if (offset >= available) {
     return 0;
   }
-  const size_t copied = std::min(count, available - offset);
-  memcpy(dst, pcm + offset, copied * sizeof(int16_t));
+  const size_t total = std::min(count, available - offset);
+  size_t copied = 0;
+  while (copied < total) {
+    const size_t at = (offset + copied) % kChunkFrames;
+    const size_t take = std::min(total - copied, kChunkFrames - at);
+    memcpy(dst + copied, chunks[(offset + copied) / kChunkFrames] + at,
+           take * sizeof(int16_t));
+    copied += take;
+  }
   return copied;
 }
 
 void PcmBuffer::clear() {
   std::lock_guard<std::mutex> guard(lock);
-  if (pcm != nullptr) {
-    psram::release(pcm);
-    pcm = nullptr;
+  for (int16_t *chunk : chunks) {
+    psram::release(chunk);
   }
+  chunks.clear();
+  chunks.shrink_to_fit();
   frames = 0;
-  capacity = 0;
+  firstFrameAt = 0;
   sampleRate = 24000;
+}
+
+void setLogSink(void (*sink)(const char *line, void *user), void *user) {
+  logSinkUser = user;
+  logSink = sink;
 }
 
 void releaseModelCache() {
@@ -1319,23 +1336,7 @@ void releaseModelCache() {
 }
 
 bool defaultModelPaths(ModelPaths &paths) {
-  paths.acoustic = kAcousticPath;
-  paths.vocoder = kVocoderPath;
-  paths.cmudict = kCmuDictPath;
-  paths.v2Model = kV2ModelPath;
-  if (fileExists(kV2GenericModelPath)) {
-    paths.v2Model = kV2GenericModelPath;
-  } else if (!fileExists(kV2ModelPath) && fileExists(kV2MicroModelPath)) {
-    paths.v2Model = kV2MicroModelPath;
-  }
-  paths.v2Lexicon = kV2LexiconPath;
-  paths.sanoModel = kSanoModelPath;
-  paths.sanoLexicon = kSanoLexiconPath;
-  paths.sanoDirectory = kSanoDirectory;
-  paths.atomModel = kAtomModelPath;
-  paths.atomLexicon = kAtomLexiconPath;
-  paths.chotuModel = kChotuModelPath;
-  paths.chotuLexicon = kChotuLexiconPath;
+  paths.root = kModelRoot;
   paths.voice = kDefaultVoice;
   paths.version = ModelVersion::Auto;
   return true;
@@ -1344,49 +1345,15 @@ bool defaultModelPaths(ModelPaths &paths) {
 bool listAvailableVoices(const ModelPaths &paths, VoiceCatalog &catalog) {
   catalog = VoiceCatalog();
   if (paths.version == ModelVersion::Atom) {
-    for (const char *voice : {"hope", "sophia", "cassidy", "james", "jasper", "mark"}) addVoice(catalog, voice);
-    return true;
-  }
-  if (paths.version == ModelVersion::Chotu) {
+    for (const char *voice : kAtomVoices) addVoice(catalog, voice);
+  } else if (paths.version == ModelVersion::Chotu) {
     for (const char *voice : kChotuVoices) addVoice(catalog, voice);
-    return true;
-  }
-  addVoice(catalog, kDefaultVoice);
-
-  if (paths.version != ModelVersion::Sano) {
-    return true;
-  }
-
-  const char *directory = paths.sanoDirectory != nullptr
-                              ? paths.sanoDirectory
-                              : kSanoDirectory;
-  DIR *dir = opendir(directory);
-  if (dir == nullptr) {
-    return true;
-  }
-
-  while (dirent *entry = readdir(dir)) {
-    if (entry->d_name[0] == '\0' || !isSafeVoiceId(entry->d_name)) {
-      continue;
+  } else {
+    for (const inflect::FoundModel &model : resolveModel(paths, buildVocoderBackend(), true).models) {
+      addVoice(catalog, model.id.c_str(), model.graph.c_str(), model.parameters);
     }
-    char modelPath[kResolvedSanoPathCapacity] = {};
-    char lexiconPath[kResolvedSanoPathCapacity] = {};
-    const int modelWritten = snprintf(modelPath, sizeof(modelPath), "%s/%s/%s",
-                                      directory, entry->d_name,
-                                      kSanoModelFilename);
-    const int lexiconWritten = snprintf(
-        lexiconPath, sizeof(lexiconPath), "%s/%s/%s", directory,
-        entry->d_name, kSanoLexiconFilename);
-    if (modelWritten < 0 || lexiconWritten < 0 ||
-        static_cast<size_t>(modelWritten) >= sizeof(modelPath) ||
-        static_cast<size_t>(lexiconWritten) >= sizeof(lexiconPath) ||
-        !fileExists(modelPath) || !fileExists(lexiconPath)) {
-      continue;
-    }
-    addVoice(catalog, entry->d_name);
   }
-  closedir(dir);
-  sortVoices(catalog);
+  if (catalog.count == 0) addVoice(catalog, kDefaultVoice);
   return true;
 }
 
@@ -1398,90 +1365,32 @@ bool modelStreamsPcm(ModelVersion version) {
   return version == ModelVersion::Atom || version == ModelVersion::Chotu;
 }
 
-bool modelFilesPresentForBackend(const ModelPaths &paths, const char *vocoderBackend,
-                                 char *missing, size_t missingSize) {
-  const ModelVersion selected = selectedModelVersion(paths, vocoderBackend);
-  if (selected == ModelVersion::Atom || selected == ModelVersion::Chotu) {
-    const bool atom = selected == ModelVersion::Atom;
-    for (const char *path : {atom ? paths.atomModel : paths.chotuModel,
-                             atom ? paths.atomLexicon : paths.chotuLexicon}) {
-      if (!fileExists(path)) {
-        copyError(missing, missingSize, path != nullptr ? path : "model paths unset");
-        return false;
-      }
-    }
-    if (missing != nullptr && missingSize > 0) missing[0] = '\0';
-    return true;
-  }
-  if (selectedModelVersion(paths, vocoderBackend) == ModelVersion::V2) {
-    if (!fileExists(paths.v2Model)) {
-      copyError(missing, missingSize, paths.v2Model);
-      return false;
-    }
-    if (!fileExists(paths.v2Lexicon)) {
-      copyError(missing, missingSize, paths.v2Lexicon);
-      return false;
-    }
-    if (missing != nullptr && missingSize > 0) {
-      missing[0] = '\0';
-    }
-    return true;
-  }
-  if (selectedModelVersion(paths, vocoderBackend) == ModelVersion::Sano) {
-    char modelPath[kResolvedSanoPathCapacity] = {};
-    char lexiconPath[kResolvedSanoPathCapacity] = {};
-    if (!resolveSanoPaths(paths, modelPath, sizeof(modelPath), lexiconPath,
-                          sizeof(lexiconPath))) {
-      copyError(missing, missingSize, "Invalid voice");
-      return false;
-    }
-    if (!fileExists(modelPath)) {
-      copyError(missing, missingSize, modelPath);
-      return false;
-    }
-    if (!fileExists(lexiconPath)) {
-      copyError(missing, missingSize, lexiconPath);
-      return false;
-    }
-    if (missing != nullptr && missingSize > 0) {
-      missing[0] = '\0';
-    }
-    return true;
-  }
-  if (!fileExists(paths.acoustic)) {
-    copyError(missing, missingSize, paths.acoustic);
-    return false;
-  }
-  if (!isGriffinLimBackend(vocoderBackend) && !fileExists(paths.vocoder)) {
-    copyError(missing, missingSize, paths.vocoder);
-    return false;
-  }
-  if (!fileExists(paths.cmudict)) {
-    copyError(missing, missingSize, paths.cmudict);
-    return false;
-  }
-  if (missing != nullptr && missingSize > 0) {
-    missing[0] = '\0';
-  }
-  return true;
-}
-
 bool modelFilesPresent(const ModelPaths &paths, char *missing,
                        size_t missingSize) {
-  return modelFilesPresentForBackend(paths, buildVocoderBackend(), missing,
-                                     missingSize);
+  char text[96];
+  bool complete = false;
+  // Walks the card again before reporting a file missing: it may be new.
+  for (bool rescan : {false, true}) {
+    complete = resolvedModelComplete(resolveModel(paths, buildVocoderBackend(), rescan),
+                                     buildVocoderBackend(), text, sizeof(text));
+    if (complete) break;
+  }
+  copyError(missing, missingSize, text);
+  return complete;
 }
 
 SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
                                 const SynthesisOptions &options,
                                 PcmBuffer &out) {
   DeferredLogScope deferLogs;
+  const unsigned long startedAt = millis();
   SynthesisResult result;
   out.clear();
 
   const char *input = text != nullptr ? text : "";
   const char *backend = selectedVocoderBackend(options);
-  const ModelVersion modelVersion = selectedModelVersion(paths, backend);
+  const ResolvedModel resolved = resolveModel(paths, backend);
+  const ModelVersion modelVersion = resolved.version;
   result.modelVersion = modelVersion;
   const int griffinLimIterations = std::max(0, options.griffinLimIterations);
   const int packedQuantTimeTile =
@@ -1505,20 +1414,13 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
   }
 
   char missing[96];
-  if (!modelFilesPresentForBackend(paths, backend, missing, sizeof(missing))) {
+  if (!resolvedModelComplete(resolved, backend, missing, sizeof(missing))) {
     snprintf(result.error, sizeof(result.error), "Missing %s", missing);
     ttsLog("[tts] model check failed error=\"%s\"\n", result.error);
     return result;
   }
 
-  char sanoModelPath[kResolvedSanoPathCapacity] = {};
-  char sanoLexiconPath[kResolvedSanoPathCapacity] = {};
-  if (modelVersion == ModelVersion::Sano &&
-      !resolveSanoPaths(paths, sanoModelPath, sizeof(sanoModelPath),
-                        sanoLexiconPath, sizeof(sanoLexiconPath))) {
-    copyError(result.error, sizeof(result.error), "Invalid voice");
-    return result;
-  }
+  const inflect::FoundModel &files = resolved.models[resolved.selected];
 
   std::string normalizedInput;
   if (modelVersion == ModelVersion::V2) {
@@ -1534,7 +1436,6 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
     input = normalizedInput.c_str();
   }
 
-  const unsigned long startedAt = millis();
   ttsLog("[tts] synth start version=%s voice=%s text_len=%u speaker=%d "
          "chunk_frames=%d\n",
          modelVersionLabel(modelVersion),
@@ -1569,57 +1470,41 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
          INFLECT_ACOUSTIC_SKIP_POSTNET,
          backend,
          griffinLimIterations);
-  if (modelVersion == ModelVersion::V2) {
-    ttsLog("[tts] v2_model=%s\n", paths.v2Model);
-    ttsLog("[tts] v2_lexicon=%s\n", paths.v2Lexicon);
-  } else if (modelVersion == ModelVersion::Sano) {
-    ttsLog("[tts] sano_model=%s\n", sanoModelPath);
-    ttsLog("[tts] sano_lexicon=%s\n", sanoLexiconPath);
-  } else if (modelVersion == ModelVersion::Atom) {
-    ttsLog("[tts] atom_model=%s\n", paths.atomModel);
-    ttsLog("[tts] atom_lexicon=%s\n", paths.atomLexicon);
-  } else if (modelVersion == ModelVersion::Chotu) {
-    ttsLog("[tts] chotu_model=%s\n", paths.chotuModel);
-    ttsLog("[tts] chotu_lexicon=%s\n", paths.chotuLexicon);
-  } else {
-    ttsLog("[tts] acoustic=%s\n", paths.acoustic);
-    ttsLog("[tts] vocoder=%s\n", paths.vocoder);
-    ttsLog("[tts] cmudict=%s\n", paths.cmudict);
-  }
+  ttsLog("[tts] model=%s lexicon=%s vocoder=%s\n", files.model.c_str(),
+         files.lexicon.c_str(), files.vocoder.c_str());
   logHeapState("start");
 
   InflectPthreadStackScope pthreadStackScope;
   (void)pthreadStackScope;
   configureInflectRuntime(
-      packedQuantTimeTile, options.shouldCancel, options.cancelUser);
+      packedQuantTimeTile, options.sanoWeightCache, options.shouldCancel, options.cancelUser);
   if (modelVersion == ModelVersion::Atom) {
     inflect::atom_reset_peak_memory();
     inflect::AtomSynthParams params;
     params.seed = options.atomSeed;
     if (!isDefaultVoice(paths.voice)) {
-      const char *voices[] = {"hope", "sophia", "cassidy", "james", "jasper", "mark"};
       bool found = false;
-      for (int index = 0; index < 6; ++index) if (strcmp(paths.voice, voices[index]) == 0) {
+      for (int index = 0; index < 6; ++index) if (strcmp(paths.voice, kAtomVoices[index]) == 0) {
         params.speaker = index; found = true; break;
       }
       if (!found) { copyError(result.error, sizeof(result.error), "Unknown Atom voice"); return result; }
     }
-    ttsLog("[tts] atom_model=%s atom_lexicon=%s speaker=%d network=f32 activations=exact dsp=fast oscillator=portable fft=portable\n",
-           paths.atomModel, paths.atomLexicon, params.speaker);
+    ttsLog("[tts] atom speaker=%d network=f32 activations=exact dsp=fast oscillator=portable fft=portable\n",
+           params.speaker);
     // Setup and load timings separate startup cost from synthesis.
     const unsigned long atomLoadStartedAt = millis();
     ttsLog("[tts] atom setup_ms=%u\n", static_cast<unsigned>(atomLoadStartedAt - startedAt));
-    const bool cached = cachedAtom && cachedModelPath == paths.atomModel &&
-                        cachedLexiconPath == paths.atomLexicon;
+    const bool cached = cachedAtom && cachedModelPath == files.model &&
+                        cachedLexiconPath == files.lexicon;
     if (!cached) {
       releaseModelCache();
       auto loaded = std::make_unique<inflect::AtomSynthesizer>();
-      if (!loaded->load(paths.atomModel, paths.atomLexicon)) {
+      if (!loaded->load(files.model, files.lexicon)) {
         copyError(result.error, sizeof(result.error), "Atom model load failed"); return result;
       }
       cachedAtom = std::move(loaded);
-      cachedModelPath = paths.atomModel;
-      cachedLexiconPath = paths.atomLexicon;
+      cachedModelPath = files.model;
+      cachedLexiconPath = files.lexicon;
     }
     inflect::AtomSynthesizer *atom = cachedAtom.get();
     ttsLog("[tts] atom load_ms=%u cached=%d\n",
@@ -1661,17 +1546,17 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
       if (voice < 0) { copyError(result.error, sizeof(result.error), "Unknown Chotu voice"); return result; }
     }
     const unsigned long loadStartedAt = millis();
-    const bool cached = cachedChotu && cachedModelPath == paths.chotuModel &&
-                        cachedLexiconPath == paths.chotuLexicon;
+    const bool cached = cachedChotu && cachedModelPath == files.model &&
+                        cachedLexiconPath == files.lexicon;
     if (!cached) {
       releaseModelCache();
       auto loaded = std::make_unique<inflect::ChotuSynthesizer>();
-      if (!loaded->load(paths.chotuModel, paths.chotuLexicon)) {
+      if (!loaded->load(files.model, files.lexicon)) {
         copyError(result.error, sizeof(result.error), "Chotu model load failed"); return result;
       }
       cachedChotu = std::move(loaded);
-      cachedModelPath = paths.chotuModel;
-      cachedLexiconPath = paths.chotuLexicon;
+      cachedModelPath = files.model;
+      cachedLexiconPath = files.lexicon;
     }
     ttsLog("[tts] chotu voice=%s load_ms=%u cached=%d\n", kChotuVoices[voice],
            static_cast<unsigned>(millis() - loadStartedAt), cached ? 1 : 0);
@@ -1715,7 +1600,7 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
 
   if (modelVersion == ModelVersion::V2) {
     ttsLog("[tts] load v2 begin\n");
-    if (!synth->load_v2(paths.v2Model, paths.v2Lexicon)) {
+    if (!synth->load_v2(files.model, files.lexicon)) {
       copyError(result.error, sizeof(result.error), "V2 model load failed");
       ttsLog("[tts] load v2 failed\n");
       return result;
@@ -1725,7 +1610,7 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
     logHeapState("after_v2");
   } else if (modelVersion == ModelVersion::Sano) {
     ttsLog("[tts] load sano begin\n");
-    if (!synth->load_sano(sanoModelPath, sanoLexiconPath)) {
+    if (!synth->load_sano(files.model, files.lexicon)) {
       copyError(result.error, sizeof(result.error), "Sano model load failed");
       ttsLog("[tts] load sano failed\n");
       return result;
@@ -1735,7 +1620,7 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
     logHeapState("after_sano");
   } else {
     ttsLog("[tts] load acoustic begin\n");
-    if (!synth->load_acoustic(paths.acoustic)) {
+    if (!synth->load_acoustic(files.model)) {
       copyError(result.error, sizeof(result.error), "Acoustic load failed");
       ttsLog("[tts] load acoustic failed\n");
       return result;
@@ -1748,7 +1633,7 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
       ttsLog("[tts] load vocoder skipped backend=griffin_lim\n");
     } else {
       ttsLog("[tts] load vocoder begin\n");
-      if (!synth->load_vocoder(paths.vocoder)) {
+      if (!synth->load_vocoder(files.vocoder)) {
         copyError(result.error, sizeof(result.error), "Vocoder load failed");
         ttsLog("[tts] load vocoder failed\n");
         return result;
@@ -1758,7 +1643,7 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
     }
 
     ttsLog("[tts] load cmudict begin\n");
-    if (!synth->load_cmudict(paths.cmudict)) {
+    if (!synth->load_cmudict(files.lexicon)) {
       copyError(result.error, sizeof(result.error), "CMU dict load failed");
       ttsLog("[tts] load cmudict failed\n");
       return result;
@@ -1772,6 +1657,7 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
     finishCancelled();
     return result;
   }
+  result.setupMs = millis() - startedAt;
   ttsLog("[tts] inference begin\n");
   logHeapState("before_inference");
   std::vector<int16_t> chunk;
@@ -1800,31 +1686,43 @@ SynthesisResult synthesizeToPcm(const char *text, const ModelPaths &paths,
   };
 
   out.setSampleRateHz(static_cast<uint32_t>(synth->sample_rate()));
-  if (modelVersion == ModelVersion::V2) {
-    inflect::V2SynthParams params;
-    params.speed = options.v2Speed;
-    params.variation = options.v2Variation;
-    params.seed = options.v2Seed;
-    params.decoder_chunk_frames = options.v2DecoderChunkFrames;
-    synth->synthesize_v2_streaming(input, params, appendAudio);
-  } else if (modelVersion == ModelVersion::Sano) {
-    inflect::SanoSynthParams params;
-    params.speaking_rate = options.sanoSpeakingRate;
-    synthesisOk = synth->synthesize_sano_streaming(input, params, appendAudio);
-  } else {
-    inflect::SynthParams params;
-    params.length_scale = options.lengthScale;
-    params.pitch_scale = options.pitchScale;
-    params.energy_scale = options.energyScale;
-    params.speaker_id = options.speakerId;
-    params.seed = options.seed;
-    params.vocoder_chunk_frames = options.vocoderChunkFrames;
-    params.vocoder_backend = backend;
-    params.griffin_lim_iterations = griffinLimIterations;
-    std::vector<float> audio = synth->synthesize(input, params);
-    logFloatAudioStats("after_synthesis", audio);
-    appendAudio(audio.data(), audio.size());
+#if defined(__cpp_exceptions)
+  try {
+#endif
+    if (modelVersion == ModelVersion::V2) {
+      inflect::V2SynthParams params;
+      params.speed = options.v2Speed;
+      params.variation = options.v2Variation;
+      params.seed = options.v2Seed;
+      params.decoder_chunk_frames = options.v2DecoderChunkFrames;
+      synth->synthesize_v2_streaming(input, params, appendAudio);
+    } else if (modelVersion == ModelVersion::Sano) {
+      inflect::SanoSynthParams params;
+      params.speaking_rate = options.sanoSpeakingRate;
+      synthesisOk = synth->synthesize_sano_streaming(input, params, appendAudio);
+    } else {
+      inflect::SynthParams params;
+      params.length_scale = options.lengthScale;
+      params.pitch_scale = options.pitchScale;
+      params.energy_scale = options.energyScale;
+      params.speaker_id = options.speakerId;
+      params.seed = options.seed;
+      params.vocoder_chunk_frames = options.vocoderChunkFrames;
+      params.vocoder_backend = backend;
+      params.griffin_lim_iterations = griffinLimIterations;
+      std::vector<float> audio = synth->synthesize(input, params);
+      logFloatAudioStats("after_synthesis", audio);
+      appendAudio(audio.data(), audio.size());
+    }
+#if defined(__cpp_exceptions)
+  } catch (const std::bad_alloc &) {
+    out.clear();
+    copyError(result.error, sizeof(result.error), "Out of memory");
+    ttsLog("[tts] synthesis ran out of memory\n");
+    logHeapState("after_out_of_memory");
+    return result;
   }
+#endif
   logHeapState("after_inference");
 #if INFLECT_PROFILE_VOCODER_OPS
   ttsLog("[tts] hot_scratch internal_total=%u psram_total=%u fallbacks=%u "

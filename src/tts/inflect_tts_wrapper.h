@@ -5,11 +5,12 @@
 #include <mutex>
 #include <stddef.h>
 #include <stdint.h>
+#include <vector>
 
 namespace tts {
 
 constexpr size_t kVoiceIdCapacity = 32;
-constexpr size_t kMaxVoiceCount = 8;
+constexpr size_t kMaxVoiceCount = 16;
 
 enum class ModelVersion : uint8_t {
   Auto,
@@ -22,6 +23,8 @@ enum class ModelVersion : uint8_t {
 
 struct VoiceInfo {
   char id[kVoiceIdCapacity] = {};
+  char graph[12] = {};     // Sano only: piperlite, nano or tiny
+  uint32_t parameters = 0; // Sano only
 };
 
 struct VoiceCatalog {
@@ -30,18 +33,7 @@ struct VoiceCatalog {
 };
 
 struct ModelPaths {
-  const char *acoustic = nullptr;
-  const char *vocoder = nullptr;
-  const char *cmudict = nullptr;
-  const char *v2Model = nullptr;
-  const char *v2Lexicon = nullptr;
-  const char *sanoModel = nullptr;
-  const char *sanoLexicon = nullptr;
-  const char *sanoDirectory = nullptr;
-  const char *atomModel = nullptr;
-  const char *atomLexicon = nullptr;
-  const char *chotuModel = nullptr;
-  const char *chotuLexicon = nullptr;
+  const char *root = "/sdcard/tts"; // walked for models, see inflect::find_models
   const char *voice = "default";
   ModelVersion version = ModelVersion::Auto;
 };
@@ -58,6 +50,7 @@ struct SynthesisOptions {
   float v2Speed = 1.0f;
   float v2Variation = 0.667f;
   float sanoSpeakingRate = 1.0f;
+  bool sanoWeightCache = true;
   uint64_t seed = 1234;
   uint64_t v2Seed = 7;
   uint32_t atomSeed = 7717;
@@ -74,7 +67,6 @@ public:
   PcmBuffer(const PcmBuffer &) = delete;
   PcmBuffer &operator=(const PcmBuffer &) = delete;
 
-  bool reserve(size_t frames);
   bool appendMono(const int16_t *samples, size_t count);
   // Copies up to count frames starting at offset and returns how many were
   // copied. Safe from another task while synthesis appends (streaming).
@@ -82,15 +74,20 @@ public:
   void clear();
 
   size_t frameCount() const { return frames.load(); }
+  // millis() when the first frame since clear() was appended; 0 before.
+  uint32_t firstFrameMs() const { return firstFrameAt.load(); }
   uint32_t sampleRateHz() const { return sampleRate; }
   void setSampleRateHz(uint32_t nextSampleRate) { sampleRate = nextSampleRate; }
 
 private:
-  // Guards the pcm pointer swap in reserve() against concurrent copies.
+  // Fixed-size PSRAM chunks: growing never copies the audio or briefly holds
+  // it twice, as a doubling buffer did (768 KB live for 10 s at 24 kHz).
+  static constexpr size_t kChunkFrames = 16384; // 32 KB, ~0.7 s at 24 kHz
+  // Guards the chunk table against concurrent copies while it grows.
   mutable std::mutex lock;
-  int16_t *pcm = nullptr;
+  std::vector<int16_t *> chunks;
   std::atomic<size_t> frames{0};
-  size_t capacity = 0;
+  std::atomic<uint32_t> firstFrameAt{0};
   uint32_t sampleRate = 24000;
 };
 
@@ -104,6 +101,9 @@ struct SynthesisResult {
   ModelVersion modelVersion = ModelVersion::Auto;
 };
 
+// While set, synthesis log lines go to sink instead of the console, from any
+// task, so a benchmark can print them after its timings; nullptr restores.
+void setLogSink(void (*sink)(const char *line, void *user), void *user);
 bool defaultModelPaths(ModelPaths &paths);
 // Frees models kept loaded between utterances (Atom, Chotu).
 void releaseModelCache();

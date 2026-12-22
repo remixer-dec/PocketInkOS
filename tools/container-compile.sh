@@ -258,6 +258,7 @@ if [[ "$TTS_APPS" != "0" ]]; then
     "$ROOT/src/apps/tts_app.cpp" \
     "$ROOT/src/tts/ggml_backend_registry_esp32.cpp" \
     "$ROOT/src/tts/inflect_tts_wrapper.cpp" \
+    "$ROOT/src/tts/tts_benchmark.cpp" \
     "$ROOT/src/tts/tts_ggml_psram_buffer.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/atom_model.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/atom_frontend.cpp" \
@@ -277,7 +278,11 @@ if [[ "$TTS_APPS" != "0" ]]; then
     "$ROOT/src/tts/InflectNanoTTS/src/v2_frontend.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/v2_model.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/sano_frontend.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/sano_piper_model.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/ruleset_lexicon.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/sano_model.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/sano_dsp.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/model_discovery.cpp" \
+    "$ROOT/src/tts/InflectNanoTTS/src/sano_conv.cpp" \
     "$ROOT/src/tts/InflectNanoTTS/src/sano_piper_decoder.cpp")
 fi
 
@@ -303,6 +308,7 @@ if [[ "${INFLECT_SANO_TESTS:-0}" == "1" ]]; then
   "$BUILD_DIR/sano-tests/test-sano-pipeline"
   g++ -std=c++17 -O2 -I"$SANO_ROOT/src" \
     "$SANO_ROOT/tests/test_sano_frontend.cpp" "$SANO_ROOT/src/sano_frontend.cpp" \
+    "$SANO_ROOT/src/ruleset_lexicon.cpp" \
     "$SANO_ROOT/src/v2_frontend.cpp" "$SANO_ROOT/src/v2_symbols.cpp" \
     -o "$BUILD_DIR/sano-tests/test-sano-frontend"
   "$BUILD_DIR/sano-tests/test-sano-frontend"

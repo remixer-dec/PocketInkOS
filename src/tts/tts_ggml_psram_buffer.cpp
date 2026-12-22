@@ -1,4 +1,5 @@
 #include "tts/tts_ggml_psram_buffer.h"
+#include "inflect-nano.h"
 #include "sys/psram_allocator.h"
 
 #include <ggml-backend-impl.h>
@@ -6,32 +7,10 @@
 #include <esp_heap_caps.h>
 
 #include <Arduino.h>
-#include <cstdarg>
-#include <cstdio>
 #include <cstring>
-
-#if __has_include(<esp_rom_sys.h>)
-#include <esp_rom_sys.h>
-#define TTS_PSRAM_HAS_ROM_PRINTF 1
-#else
-#define TTS_PSRAM_HAS_ROM_PRINTF 0
-#endif
 
 namespace tts {
 namespace {
-
-void ttsLog(const char *format, ...) {
-  char line[160];
-  va_list args;
-  va_start(args, format);
-  vsnprintf(line, sizeof(line), format, args);
-  va_end(args);
-#if TTS_PSRAM_HAS_ROM_PRINTF
-  esp_rom_printf("%s", line);
-#else
-  Serial.print(line);
-#endif
-}
 
 void *alignedBase(ggml_backend_buffer_t buffer) {
   uintptr_t data = reinterpret_cast<uintptr_t>(buffer->context);
@@ -95,11 +74,11 @@ ggml_backend_buffer_t allocBuffer(ggml_backend_buffer_type_t buft,
                                   size_t size) {
   void *data = psram::allocate(size + TENSOR_ALIGNMENT);
   if (data == nullptr) {
-    ttsLog("[tts] ggml psram alloc failed bytes=%u\n",
+    inflect::runtime_log("[tts] ggml psram alloc failed bytes=%u\n",
            static_cast<unsigned>(size + TENSOR_ALIGNMENT));
     return nullptr;
   }
-  ttsLog("[tts] ggml psram allocated bytes=%u\n",
+  inflect::runtime_log("[tts] ggml psram allocated bytes=%u\n",
          static_cast<unsigned>(size));
   return ggml_backend_buffer_init(buft, kPsramBufferInterface, data, size);
 }

@@ -5,6 +5,7 @@
 #include "sys/audio/audio_playback_renderer.h"
 #include "sys/services/touch_input.h"
 #include "tts/inflect_tts_wrapper.h"
+#include "tts/tts_benchmark.h"
 #include "ui/components/t9_keyboard_component.h"
 #include "ui/ui_helpers.h"
 #include "ui/qwerty_zoom/qwerty_zoom_keyboard_component.h"
@@ -77,6 +78,8 @@ private:
   bool leadReached = false;
   uint32_t playbackRetryAt = 0; // millis(); a failed streaming start retries
   UiPressFeedback press;
+  tts::Benchmark benchmark;
+  bool benchmarkShown = false; // status shows the benchmark's line
 
   T9KeyboardComponent inputKeyboard;
   QwertyZoomKeyboardComponent zoomKeyboard;
@@ -98,9 +101,11 @@ private:
   void drawMain(Adafruit_GFX &gfx);
   bool handleKeyboardTouch(const TouchPoint &point);
   bool startSynthesis();
+  void startBenchmark();
   bool startPlayback();
   void stopPlayback();
   bool synthesisBusy() const;
+  tts::SynthesisOptions synthesisOptions() const;
   void finishSynthesis();
   void setStatus(const char *nextStatus);
   static void synthesisTaskEntry(void *user);

@@ -29,12 +29,14 @@ const UiRect kTextBox = {8, 38, 184, 70};
 const UiRect kBackendButton = {8, 124, 58, 20};
 const UiRect kParameterButton = {72, 124, 58, 20};
 const UiRect kModelButton = {136, 124, 56, 20};
+const UiRect kTestButton = {150, 4, 44, 18};
 const int8_t kInputButtonId = 0;
 const int8_t kSpeakButtonId = 1;
 const int8_t kPlaybackButtonId = 2;
 const int8_t kBackendButtonId = 3;
 const int8_t kParameterButtonId = 4;
 const int8_t kModelButtonId = 5;
+const int8_t kTestButtonId = 6;
 
 // Tapping the text box cycles these, so models can be compared without typing.
 // Each covers a different frontend case and stays under MAX_TEXT_LENGTH.
@@ -155,6 +157,10 @@ void TtsApp::reset() {
     setStatus("Cancelling...");
     return;
   }
+  if (benchmark.running()) {
+    benchmark.cancel();
+    return;
+  }
   cancelRequested = false;
   inputText = "hey";
   phraseIndex = 0;
@@ -190,6 +196,15 @@ bool TtsApp::update() {
     finishSynthesis();
     dirty = true;
   }
+  if (benchmarkShown) {
+    char line[sizeof(status)];
+    benchmark.status(line, sizeof(line));
+    if (strcmp(line, status) != 0) {
+      setStatus(line);
+      dirty = true;
+    }
+    benchmarkShown = benchmark.running();
+  }
   // Streaming models start playing the first sentence while the rest of the
   // text is still being synthesized.
   if (kAutoPlaybackAfterSynthesis && state == State::Synthesizing &&
@@ -217,6 +232,18 @@ bool TtsApp::update() {
 bool TtsApp::handleTouch(const TouchPoint &point) {
   if (keyboardOpen) {
     return handleKeyboardTouch(point);
+  }
+  if (uiTouchContains(kTestButton, point)) {
+    press.press(kTestButtonId);
+    if (benchmark.running()) {
+      benchmark.cancel();
+    } else {
+      startBenchmark();
+    }
+    return true;
+  }
+  if (benchmark.running()) {
+    return false;
   }
   if (uiTouchContains(kInputButton, point)) {
     press.press(kInputButtonId);
@@ -308,7 +335,7 @@ bool TtsApp::handlePowerButton() {
     stopPlayback();
     return true;
   }
-  if (taskRunning || state == State::Synthesizing) {
+  if (synthesisBusy()) {
     return true;
   }
   if (state == State::Ready) {
@@ -322,8 +349,8 @@ bool TtsApp::handlePowerButton() {
 }
 
 bool TtsApp::hasActiveSession() const {
-  return keyboardOpen || taskRunning || state == State::Playing ||
-         inputText.length() > 0;
+  return keyboardOpen || taskRunning || benchmark.running() ||
+         state == State::Playing || inputText.length() > 0;
 }
 
 void TtsApp::stopAudio() {
@@ -349,7 +376,7 @@ void TtsApp::stopPlayback() {
 }
 
 bool TtsApp::synthesisBusy() const {
-  return taskRunning || state == State::Synthesizing;
+  return taskRunning || state == State::Synthesizing || benchmark.running();
 }
 
 void TtsApp::cancelAndStop() {
@@ -364,6 +391,10 @@ void TtsApp::cancelAndStop() {
 void TtsApp::release() {
   if (taskRunning) {
     cancelRequested = true;
+    return;
+  }
+  if (benchmark.running()) {
+    benchmark.cancel(); // it frees its models and PCM when it ends
     return;
   }
   stopAudio();
@@ -589,6 +620,8 @@ void TtsApp::drawKeyboard(Adafruit_GFX &gfx) {
 void TtsApp::drawMain(Adafruit_GFX &gfx) {
   gfx.setTextColor(1);
   drawCentered(gfx, "TTS", 8, 2);
+  uiDrawButton(gfx, kTestButton, benchmark.running() ? "STOP" : "TEST",
+               benchmark.running() || press.isPressed(kTestButtonId));
   gfx.setTextSize(1);
   gfx.setCursor(10, 28);
   gfx.print(status);
@@ -686,8 +719,30 @@ bool TtsApp::handleKeyboardTouch(const TouchPoint &point) {
   return true;
 }
 
+void TtsApp::startBenchmark() {
+  if (synthesisBusy()) {
+    return;
+  }
+  if (!sdStorageMounted()) {
+    state = State::Error;
+    setStatus("SD card not mounted");
+    return;
+  }
+  // Its baselines should not count this screen's audio.
+  stopAudio();
+  pcm.clear();
+  state = State::Idle;
+  if (!benchmark.start(synthesisOptions())) {
+    setStatus("Test could not start");
+    ttsAppLog("[tts-app] benchmark start failed\n");
+    return;
+  }
+  benchmarkShown = true;
+  ttsAppLog("[tts-app] benchmark started; report prints when done\n");
+}
+
 bool TtsApp::startSynthesis() {
-  if (taskRunning || state == State::Synthesizing) {
+  if (synthesisBusy()) {
     ttsAppLog("[tts-app] synth ignored already running\n");
     return true;
   }
@@ -841,6 +896,14 @@ bool TtsApp::synthesisCancelled(void *user) {
   return app != nullptr && app->cancelRequested.load();
 }
 
+tts::SynthesisOptions TtsApp::synthesisOptions() const {
+  tts::SynthesisOptions options;
+  options.vocoderBackend = vocoderBackendName();
+  options.griffinLimIterations = griffinLimIterations;
+  options.packedQuantTimeTile = packedQuantTimeTile;
+  return options;
+}
+
 void TtsApp::synthesisTask() {
   LockscreenGuard sleepGuard;
   ttsAppLog("[tts-app] synth task stack_hwm_start=%u\n",
@@ -849,10 +912,7 @@ void TtsApp::synthesisTask() {
   tts::defaultModelPaths(paths);
   paths.version = modelVersion;
   paths.voice = voiceName();
-  tts::SynthesisOptions options;
-  options.vocoderBackend = vocoderBackendName();
-  options.griffinLimIterations = griffinLimIterations;
-  options.packedQuantTimeTile = packedQuantTimeTile;
+  tts::SynthesisOptions options = synthesisOptions();
   options.shouldCancel = synthesisCancelled;
   options.cancelUser = this;
   lastResult = tts::synthesizeToPcm(taskText, paths, options, pcm);
