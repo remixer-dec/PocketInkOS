@@ -45,8 +45,7 @@ Promise handlers run in order, after the current app callback returns or while
 it is held by `await`, and only after their Promise resolves or rejects. A pending file picker, capture, or
 network request cannot call its `.then(...)` handler early. Hardware and
 network work may run elsewhere, but JavaScript handlers always return to the
-VM task. Each Promise supports one continuation branch; build longer flows by
-chaining the Promise returned from `.then(...)`.
+VM task.
 `fetch(url, options?)` returns a Promise and
 supports `method`, string `body`, short-string `headers`, `timeout` from
 100–30,000 ms, and `maxBytes` from 1–65,536 bytes. Responses provide
@@ -152,30 +151,32 @@ owned by the app API session and released when the script exits.
 ## Supported language
 
 The subset includes `let`, `const`, `var`, block scope,
-named functions, arrows, `async` functions and arrows, arrays, byte-packed
-`Uint8Array`s, Sets, string-keyed Maps, objects, computed properties,
-optional chaining, nullish coalescing, template literals, common loops and
-operators, Promises, minimal `async`/`await`, `Math`, JSON, Date, and basic type
+named functions, arrows, `async` functions and arrows, closures, hoisting,
+`this`, prototypes, classes, arrays, typed arrays, Sets, Maps, objects, computed properties,
+optional chaining, nullish coalescing, template literals, common loops with
+labels, operators, Proxies, Promises, minimal `async`/`await`, `Math`, JSON, Date, and basic type
 constructors. Array and object destructuring works in declarations,
 assignments, function parameters, classic `for`, and `for...of`. Patterns may
-be nested and use array holes, defaults, object shorthand, aliases, and final
-rest bindings. Object literals accept methods, `async` methods, and computed
-keys; methods have no `this`. Assigning `array.length` truncates or extends the
+be nested and use array holes, computed keys, defaults, object shorthand, aliases, and final
+rest bindings. Object literals accept methods, `async` methods, getters,
+setters, and computed keys. Assigning `array.length` truncates or extends the
 array. Spread works in arrays, objects, and calls, and final function
-parameters may be rest parameters. Computed-key patterns remain unsupported;
-defaults apply to leaf bindings, not an entire nested subpattern.
+parameters may be rest parameters.
+
+Tagged templates pass their strings, with `raw`, and values to the tag, and
+`String.raw` is available. The array of strings is created once per place in the
+source, so libraries can recognize a template by it.
 
 Basic `switch`/`case`/`default`, the comma operator, unary `delete` and `void`,
 the `in` operator for objects/arrays/strings, tag-based `instanceof`, lazy
 function `arguments`, and `typeof` on missing identifiers are supported.
-`Object.defineProperty` accepts descriptor syntax but stores only `value`;
-descriptor flags are intentionally ignored because objects have no prototype
-or property-attribute layer. `arguments` is a snapshot array rather than an
+`Object.defineProperty` stores `value`, `get`, `set`, and `enumerable`;
+`writable` and `configurable` are ignored. `arguments` is a snapshot array rather than an
 alias of named parameters, and deleting a dense array index stores `undefined`
 without adding a separate hole bitmap.
 
-`throw` accepts any value. `try...catch` supports a named catch binding or
-`catch { ... }`. `Error`, `TypeError`, `RangeError`, `ReferenceError`,
+`throw` accepts any value. `try` takes `catch`, `finally`, or both; the catch
+binding may be a name, a pattern, or left out. `Error`, `TypeError`, `RangeError`, `ReferenceError`,
 `SyntaxError`, `EvalError`, and `URIError` expose `name`, `message`, and
 `toString()`. Thrown values cross function calls and become Promise rejections
 inside async functions, Promise executors, and continuation handlers.
@@ -205,18 +206,45 @@ that global only in the importing module. Available namespace modules are
 
 Common collection, object, string, and number helpers are available, including
 `map`, `filter`, `reduce`, `sort`, `splice`, `findIndex`, `flat`,
-`Object.keys/values/entries/assign/defineProperty`, string padding and trimming,
-number finite/integer checks, and `Math.sin/cos/tan/log/exp/atan2`.
-Maps provide `get/set/has/delete/clear/keys/values/entries/forEach` and coerce
-keys to strings. `process` provides mutable `env`, `argv`, `cwd()`, `pid`, and
+`Object.keys/values/entries/assign/defineProperty/getOwnPropertyDescriptors`,
+string padding and trimming,
+number finite/integer checks, and `Math.sin/cos/tan/asin/log/exp/atan2`.
+Maps provide `get/set/has/delete/clear/keys/values/entries/forEach`. They
+compare objects by identity and coerce other keys to strings. `WeakMap` and
+`WeakSet` store each entry in its key object, 24 bytes each, so lookups take
+constant time and entries are freed together with their key.
+`Object.freeze` returns its argument without protecting it, and
+`localeCompare` compares bytes. `process` provides mutable `env`, `argv`, `cwd()`, `pid`, and
 `nextTick()` through the existing bounded job queue.
 
-`var` may be redeclared and stays visible after a `for` loop that declares it,
-but not after the block, `switch`, or `catch` around it, and it is not hoisted.
-Destructured `var` names follow `let` rules.
+`Symbol()`, `Symbol.for()` and the well-known symbols serve as unique property
+keys that enumeration, copying and JSON skip. They are marked strings inside, so
+turning one into text shows that marker instead of `Symbol(name)`. The engine
+itself only calls `Symbol.iterator`.
 
-`for...of` and spread accept arrays, strings, Sets, Maps, and `Uint8Array`s;
-anything else throws a `TypeError`. `parseInt` detects `0x` and, beyond
+Declarations are hoisted as in JavaScript: functions can be called before their
+declaration, `var` belongs to the whole function, and using `let`, `const`, or a
+class too early throws a `ReferenceError`. Destructured `var` names follow `let`
+rules.
+
+`for...of`, spread, array patterns, and constructors such as `Set` accept arrays,
+strings, Sets, Maps, typed arrays, and objects with a `[Symbol.iterator]`
+method; anything else throws a `TypeError`. Only `for...of` reads such an object
+step by step, the others collect its values first, and none calls `return()`.
+`keys()`, `values()`, `entries()`, and `matchAll()` return arrays with an added
+`next()`, which removes and returns the first item.
+
+`Proxy` supports the traps `get`, `set`, `has`, `deleteProperty`, `ownKeys`,
+`getOwnPropertyDescriptor`, `defineProperty`, `apply`, and `construct`, and
+`Reflect` has the matching functions. A proxy takes 24 bytes, and other objects
+pay nothing for the feature. Differences from JavaScript:
+
+- Trap results are not checked against the target.
+- Array methods work on a copy and write the changed items back, so the traps
+  see fewer steps. `delete proxy.x` runs the `get` trap first.
+- Host functions receive the target instead of the proxy.
+
+`parseInt` detects `0x` and, beyond
 JavaScript, `0b`. String and template escapes such as `\xE9` and `\u{1F600}`
 produce UTF-8 text, so use `Uint8Array` for raw bytes above `0x7F`.
 
@@ -224,15 +252,58 @@ Scripts minified with terser or esbuild run as long as their source stays
 within this subset. Top-level names must be kept, since the host looks up
 callbacks such as `onDraw` by name.
 
-Function declarations become visible only after execution reaches the
-declaration; there is no separate hoisting pass. Named recursion works, but
-functions do not capture caller locals. Promises currently support one
-continuation branch.
+Promises provide `then/catch/finally` and
+`Promise.all/race/allSettled/any`, which take an array or Set. A pending
+Promise takes 48 bytes, and so does every handler after its first.
 
-Advanced object-oriented features such as classes, prototypes, and `this`,
-along with closures, `try...finally`, Error stacks/custom properties, regex,
-and multiple Promise branches, are unsupported. Async continuations
-cannot be fully suspended, and Unicode support is limited.
+`Uint8Array`, `Int8Array`, `Uint8ClampedArray`, the 16- and 32-bit integer
+arrays, `Float32Array`, and `Float64Array` store packed elements and provide
+`set/slice/subarray/fill` and the static `from/of`. Views made by `subarray` or
+from an `ArrayBuffer` share memory with their source. `DataView` and the other
+array methods are missing, and `array.buffer` creates a new `ArrayBuffer` object
+over the same bytes on each access unless the array was made from one.
+
+Regex literals and `RegExp` support groups, alternatives, greedy and lazy
+repeats, lookahead, `\1`–`\9`, and the flags `g i m s u y`, with up to 15
+captures. They work with `test`, `exec`, `match`, `matchAll`, `replace`,
+`replaceAll`, `search`, and `split`. Lookbehind, named groups, `\p{}`, and
+`\u{}` are missing, `i` covers ASCII letters, and positions count bytes. A
+capture in a repeated group keeps its last value. Literals are checked on first
+use. Matching counts against `maxSteps` and borrows heap space that grows with
+the number of open choices, 1 KB or less for most patterns.
+
+Error stacks and generators are unsupported. Async continuations cannot be fully suspended, and Unicode
+support is limited.
+
+### Closures, prototypes, and classes
+
+A closure keeps only the outer variables that its text mentions. Constants are
+copied into it. Other variables move to a shared 16-byte cell, so every closure
+sees later changes, and `let` loops get a new variable per pass. Global variables
+are never captured; functions find them by name. A function literal that is only
+passed to a method such as `map()` is freed as soon as the call returns.
+
+`prototype`, `constructor`, `new`, `instanceof`, `call`, `apply`, `bind`, and
+`Object.create/getPrototypeOf/setPrototypeOf` work on functions and objects.
+Classes support `extends`, `super`, fields, statics, `static` blocks, accessors,
+and `#private` members. Methods are stored once, in the prototype.
+
+`Array`, `Map`, `Set`, `Uint8Array`, `Object`, and the Error types can be
+extended. Values of these types take fields of their own, and prototypes such as
+`Array.prototype` accept new methods; the memory for either is only used once a
+script does so. Differences from JavaScript:
+
+- `for...in` lists an object's own fields only.
+- `this` is `undefined` in a plain function call and at the top level.
+- A private member is only accessible from methods, constructors, fields, and
+  arrow functions inside them, not from a nested `function`. `#name in object` is
+  unsupported.
+- Computed names of instance fields are evaluated for every new object.
+- Array methods called on a subclass return plain arrays, and classes do not
+  inherit static helpers of built-in types, such as `Array.from`.
+- Only names written in the declaration appear in `fn.name`; anonymous functions
+  have an empty name. `valueOf` is not used by operators, and `toString` is.
+- `super(...)` must be called directly in the constructor.
 
 ## JSON parser choices
 
@@ -250,6 +321,10 @@ important.
 
 ## Memory and native bindings
 
+An object takes 16 bytes plus 24 per field; field names are shared. A function
+takes 40 bytes, plus 8 per parameter and 16 per captured variable. Sizes are
+rounded up to 8 bytes.
+
 All script allocations are scoped to the active app. The VM uses an adaptive
 PSRAM workspace with a 160 KiB floor and reserves at least 512 KiB or 25% of
 free PSRAM for fetch, UI, and system work. Limits are 96 KiB for the entry
@@ -261,7 +336,8 @@ remains small internal-RAM state.
 Strings built with standalone `+=` reuse geometrically grown PSRAM blocks;
 aliased or expression-nested assignments retain immutable semantics.
 
-GC runs between callbacks once `Options::maxGarbageBytes` (64 KiB in the
+GC runs between callbacks, and between the passes of loops in the outermost
+function of a callback or script, once `Options::maxGarbageBytes` (64 KiB in the
 adapter) has been allocated, or a quarter of the free tail if that is less, so
 `PocketInkJS.heapUsed()` includes garbage that is not collected yet. The ends of
 parsed blocks are remembered in `Options::maxSkipSpans` entries, which lets
@@ -289,6 +365,9 @@ blocks are coalesced, and remaining blocks return to the VM when the lease is
 destroyed. A lease and its allocator callbacks must not outlive the
 `Runtime`, cross runtime-owner cores, or be retained after the lease ends.
 Allocation failure returns `nullptr` without setting a runtime error.
+
+A value that native code holds from one call into the runtime to the next must be
+kept with `runtime.retain()`. Values used within one native callback are safe.
 
 Register ordinary dotted names with `runtime.bind(...)` and receiver-aware
 methods with `runtime.bindMethod(...)`.

@@ -247,6 +247,244 @@ for (let round = 0; round < 3; round++) {
   require(budget.number("hits") == 500, "large block result");
 }
 
+void closures() {
+  Fixture f;
+  f.eval(R"JS(
+function counter() { let n = 0; return {inc: () => ++n, get() { return n }} }
+const a = counter(), b = counter()
+a.inc(); a.inc(); b.inc()
+const separate = a.get() + "," + b.get()
+const curry = x => y => z => x + y + z
+const curried = curry(1)(2)(3)
+const perPass = []
+for (let i = 0; i < 3; i++) perPass.push(() => i)
+const passes = perPass.map(g => g()).join()
+const shared = []
+for (var j = 0; j < 3; j++) shared.push(() => j)
+const sharedVar = shared.map(g => g()).join()
+function once() {
+  function setup() { setup = () => "again"; return "first" }
+  return setup() + " " + setup()
+}
+const redefined = once()
+const memo = (g => { const seen = {}; return x => x in seen ? "hit" : (seen[x] = g(x)) })(x => x * 2)
+const memoized = memo(4) + "," + memo(4)
+let kept = []
+function late() { return kept.map(g => g()).join() }
+for (let i = 0; i < 3; i++) { const o = {i}; kept.push(() => o.i * 2) }
+)JS");
+  f.text("separate", "2,1");
+  require(f.number("curried") == 6, "nested captures");
+  f.text("passes", "0,1,2");
+  f.text("sharedVar", "3,3,3");
+  f.text("redefined", "first again");
+  f.text("memoized", "8,hit");
+  f.runtime.collectGarbage();
+  const PocketInkJS::RunResult late = f.runtime.call("late");
+  const PocketInkJS::StringView text = f.runtime.stringView(late.value);
+  require(late.ok && text.size == 5 && std::memcmp(text.data, "0,2,4", 5) == 0,
+          "captures survive a collection");
+}
+
+void hoisting() {
+  Fixture f;
+  f.eval(R"JS(
+const early = twice(4)
+function twice(x) { return x * factor }
+var factor = 2
+const beforeVar = typeof factor
+function mutual(n) { return even(n); function even(n) { return n == 0 || odd(n - 1) } function odd(n) { return n != 0 && even(n - 1) } }
+const isEven = mutual(10)
+let dead = ""
+function deadZone() { try { value } catch (e) { dead = e.name } let value = 1; return value }
+const alive = deadZone()
+function block(x) { if (x) { var inner = 5 } return inner }
+const outlives = block(true) + "," + block(false)
+)JS");
+  require(std::isnan(f.number("early")), "function before its declaration");
+  f.text("beforeVar", "number");
+  require(f.boolean("isEven"), "functions refer to later ones");
+  f.text("dead", "ReferenceError");
+  require(f.number("alive") == 1, "variable works after its declaration");
+  f.text("outlives", "5,undefined");
+}
+
+void prototypes() {
+  Fixture f;
+  f.eval(R"JS(
+function Animal(name) { this.name = name }
+Animal.prototype.speak = function() { return this.name + "!" }
+function Dog(name) { Animal.call(this, name) }
+Dog.prototype = Object.create(Animal.prototype)
+Dog.prototype.constructor = Dog
+const dog = new Dog("Rex")
+const spoke = dog.speak() + (dog instanceof Animal) + (dog.constructor === Dog)
+Dog.prototype.speak = function() { return "dog " + Animal.prototype.speak.call(this) }
+const overridden = dog.speak()
+delete Dog.prototype.speak
+const revealed = dog.speak()
+const ownKeys = Object.keys(dog).join() + JSON.stringify(dog)
+const box = {v: 2, get double() { return this.v * 2 }, set double(x) { this.v = x / 2 }}
+box.double = 10
+const accessors = box.v + "," + box.double
+function sum(...rest) { return this.base + rest.reduce((a, b) => a + b, 0) }
+const bound = sum.bind({base: 1}, 2).bind({base: 9}, 3)(4) + "," + sum.apply({base: 5}, [1, 1])
+Array.prototype.last = function() { return this[this.length - 1] }
+const extended = [1, 2, 3].last() + "," + "last" in [] + Object.prototype.toString.call([])
+const arrow = {v: 7, get() { return [1].map(() => this.v)[0] }}.get()
+let loop = ""
+try { const x = {}; Object.setPrototypeOf(x, Object.create(x)) } catch (e) { loop = e.name }
+let nested = x => x
+for (let i = 0; i < 500; i++) nested = nested.bind(null)
+const deepBind = nested(3)
+const map = new Map([["a", 1]])
+map.note = "n"
+const mapFields = map.note + map.size + [...map.keys()].join() + map.a
+)JS");
+  f.text("spoke", "Rex!truetrue");
+  f.text("overridden", "dog Rex!");
+  f.text("revealed", "Rex!");
+  f.text("ownKeys", "name{\"name\":\"Rex\"}");
+  f.text("accessors", "5,10");
+  f.text("bound", "10,7");
+  require(f.number("arrow") == 7, "arrow keeps this");
+  f.text("loop", "TypeError");
+  require(f.number("deepBind") == 3, "repeated bind does not nest");
+  f.text("mapFields", "n1aundefined");
+}
+
+void classes() {
+  Fixture f;
+  f.eval(R"JS(
+class Shape {
+  static made = 0
+  #secret = "s"
+  sides = 0
+  constructor(name) { this.name = name; Shape.made++ }
+  get label() { return this.name + this.sides }
+  secret() { return this.#secret }
+  static create(...args) { return new this(...args) }
+  toString() { return "<" + this.name + ">" }
+}
+class Square extends Shape {
+  #secret = "q"
+  sides = 4
+  constructor(size) { super("square"); this.size = size }
+  get label() { return super.label + "x" + this.size }
+  own() { return this.#secret + super.secret() }
+}
+class Tiny extends Square {}
+const tiny = Tiny.create(1)
+const label = tiny.label + " " + tiny.own() + " " + tiny + " " + [tiny].join()
+const chain = "" + (tiny instanceof Tiny) + (tiny instanceof Shape) + Tiny.made + tiny.constructor.name
+const fields = JSON.stringify(tiny)
+class HttpError extends Error { constructor(m, code) { super(m); this.name = "HttpError"; this.code = code } }
+let caught = ""
+try { throw new HttpError("gone", 410) } catch (e) { caught = e + e.code + (e instanceof HttpError) + (e instanceof Error) }
+class Stack extends Array { peek() { return this[this.length - 1] } }
+const stack = new Stack(); stack.push(1, 2)
+const stacked = stack.peek() + "," + stack.length + Array.isArray(stack)
+let errors = ""
+const failing = [
+  () => Shape(),
+  () => { class A extends Shape { constructor() { this.x = 1 } } new A() },
+  () => { class A extends Shape { constructor() {} } new A() },
+  () => { class A extends 5 {} },
+  () => new (() => 1)(),
+  () => new Later() // Declared further down.
+]
+for (const g of failing) try { g(); errors += "-" } catch (e) { errors += e.name[0] }
+const Mixed = (B => class extends B { extra = [1, 2].map(x => x * this.size) })(Square)
+const mixed = new Mixed(3).extra.join()
+class Later {}
+)JS");
+  f.text("label", "square4x1 qs <square> <square>");
+  f.text("chain", "truetrue1Tiny");
+  f.text("fields", "{\"sides\":4,\"name\":\"square\",\"size\":1}");
+  f.text("caught", "HttpError: gone410truetrue");
+  f.text("stacked", "2,2true");
+  f.text("errors", "TRRTTR");
+  f.text("mixed", "3,6");
+}
+
+// Everything an outer loop still needs must survive the collections that run
+// between the passes of the loops inside it.
+void collectionDuringLoops() {
+  PocketInkJS::Options options;
+  options.maxGarbageBytes = 0; // On every pass.
+  options.maxSteps = 4000000;
+  Fixture f(options, 96U * 1024U);
+  f.eval(R"JS(
+let total = 0, deleted = "", pairs = [], waited = ""
+function busy(n) { for (let i = 0; i < n; i++) { const t = {i, list: [i]}; total += t.list[0] >= 0 ? 1 : 0 } }
+function onUpdate() {
+  for (let i = 0; i < 5000; i++) { const t = {i, list: [i, "text" + i]}; total += t.list.length > 0 ? 1 : 0 }
+  const source = {a: {x: 1}, b: {x: 2}, c: {x: 3}}
+  for (const k in source) {
+    const v = source[k]
+    delete source[k]
+    for (let i = 0; i < 3; i++) { const t = [i, {v}]; deleted += t[1].v.x }
+  }
+  const map = new Map([["a", {q: 1}], ["b", {q: 2}]])
+  for (const pair of map) {
+    map.delete(pair[0])
+    for (let i = 0; i < 3; i++) { const t = [i] }
+    pairs.push(pair)
+  }
+  for (const [k, v] of new Map([["d", {q: 3}], ["e", {q: 4}], ["f", {q: 5}]])) {
+    const made = []
+    for (let i = 0; i < 4; i++) { const t = [i]; made.push([k + i]) }
+    pairs.push(made[3][0] + v.q)
+  }
+  for (const s of [["a" + total], ["b" + total]].map(x => x[0]))
+    for (let i = 0; i < 3; i++) { const t = [i]; if (i == 2) deleted += s[0] }
+}
+async function load() {
+  for (let i = 0; i < 4; i++) { const t = {i}; waited += await Promise.resolve(t.i) }
+  return {v: 5}
+}
+async function direct() {
+  let made = []
+  for (let i = 0; i < 6; i++) { const t = {i}; if (i > 2) made.push([i]) }
+  return "made " + made.join()
+}
+function start() {
+  load().then(o => { for (let i = 0; i < 4; i++) { const t = [i] } return o })
+        .then(o => { for (let i = 0; i < 4; i++) { const t = [o] } waited += "+" + o.v })
+}
+)JS");
+  require(f.runtime.call("onUpdate").ok, "allocation-heavy callback");
+  require(f.number("total") == 5000, "every pass ran");
+  require(f.runtime.memoryStats().peakHeapUsedBytes < 24U * 1024U,
+          "garbage is collected during the callback");
+  f.text("deleted", "111222333ab");
+  f.eval("const pairText = JSON.stringify(pairs)");
+  f.text("pairText", "[[\"a\",{\"q\":1}],[\"b\",{\"q\":2}],"
+                     "\"d33\",\"e34\",\"f35\"]");
+  require(f.runtime.call("start").ok && f.runtime.drainJobs(32).ok,
+          "promise callbacks with loops");
+  f.text("waited", "0123+5");
+  const PocketInkJS::RunResult direct = f.runtime.call("direct");
+  const PocketInkJS::StringView made =
+      f.runtime.stringView(f.runtime.promiseResult(direct.value));
+  require(direct.ok && made.size == 10 &&
+              std::memcmp(made.data, "made 3,4,5", 10) == 0,
+          "async callback keeps its own Promise");
+}
+
+void emptyCollectionsAndBudget() {
+  PocketInkJS::Options options;
+  options.maxSteps = 5000;
+  Fixture f(options);
+  f.eval("const lengths = [[].sort(), [].reverse(), [].splice(0, 1)]"
+         ".map(a => a.length).join(); new Set().clear()");
+  f.text("lengths", "0,0,0");
+  // Used to hang: `accept(',')` succeeded without moving on.
+  f.eval("function spin() { for (;;) {} }\n"
+         "function comma() { return spin(), 1 }");
+  require(!f.runtime.call("comma").ok, "endless loop before a comma ends");
+}
+
 void enumeration() {
   Fixture f;
   f.eval(R"JS(
@@ -491,7 +729,8 @@ function intact() {
   for (int i = 0; i < 1000; i++)
     require(f.runtime.callIfFunction("churn", nullptr, 0, nullptr).ok,
             "GC reclaims with a full mark stack");
-  require(f.runtime.memoryStats().heapUsedBytes < before + 16U * 1024U,
+  require(f.runtime.memoryStats().heapUsedBytes <
+              before + options.maxGarbageBytes + 4U * 1024U,
           "GC keeps the heap bounded");
   const PocketInkJS::RunResult intact =
       f.runtime.callIfFunction("intact", nullptr, 0, nullptr);
@@ -622,6 +861,415 @@ const chosenNullish = null ?? 9
   require(f.number("skipped") == 0, "logical short circuit");
   require(f.number("shortNullish") == 7 && f.number("chosenNullish") == 9,
           "nullish behavior");
+}
+
+void finallyAndCatch() {
+  Fixture f;
+  f.eval(R"JS(
+let log = ""
+function early() { try { return "a" } finally { log += "1" } }
+function both() { try { throw 1 } catch (e) { return "c" + e } finally { log += "2" } }
+function override() { try { throw 1 } finally { return "kept" } }
+function loop() {
+  let seen = ""
+  for (let i = 0; i < 4; i++) {
+    try { if (i == 1) continue; if (i == 3) break; seen += i } finally { seen += "f" }
+  }
+  return seen
+}
+function nested() {
+  try { try { throw new TypeError("deep") } finally { log += "3" } }
+  catch ({name, message}) { return name + message }
+}
+function held() {
+  try { return ["r", 1].concat([2]) } finally { for (let i = 0; i < 2000; i++) { const junk = [i] } }
+}
+const results = [early(), both(), override(), loop(), nested()].join("|")
+const word = {finally: 5}.finally
+)JS");
+  f.text("results", "a|c1|kept|0ff2ff|TypeErrordeep");
+  f.text("log", "123");
+  require(f.number("word") == 5, "finally as a property name");
+  // The collector runs in loops of the outermost function, here in `finally`.
+  const PocketInkJS::RunResult kept = f.runtime.call("held");
+  require(kept.ok && f.runtime.arrayLength(kept.value) == 3,
+          "return value survives a finally block");
+  // An error passing through keeps the place where it was thrown.
+  f.evalFails("try {\n  missing.x\n} finally { let a = 1 }", "rethrow");
+  require(f.runtime.error().line == 2, "error line behind finally");
+  f.evalFails("try { 1 }", "try alone");
+}
+
+void promiseBranches() {
+  Fixture f;
+  f.eval(R"JS(
+let log = ""
+const note = v => { log += v + " " }
+let settle
+const shared = new Promise(resolve => { settle = resolve })
+shared.then(v => note("a" + v))
+shared.then(v => note("b" + v)).then(() => note("b2"))
+shared.finally(() => note("c"))
+settle(1)
+shared.then(v => note("d" + v))
+const later = (value, ticks, bad) => new Promise((resolve, reject) => {
+  let wait = Promise.resolve()
+  for (let i = 0; i < ticks; i++) wait = wait.then(() => 0)
+  wait.then(() => bad ? reject(value) : resolve(value))
+})
+let all, empty, race, settled, any, none, failed, wrong
+Promise.all([later("x", 5), 2, later("y", 1)]).then(v => { all = v.join() })
+Promise.all([]).then(v => { empty = "" + v.length })
+Promise.all([later(1, 3), later("bad", 1, true)]).then(null, e => { failed = e })
+Promise.all(5).catch(e => { wrong = e.name })
+Promise.race([later("slow", 6), later("fast", 2)]).then(v => { race = v })
+Promise.allSettled([later(1, 2), Promise.reject("no")]).then(v => { settled = JSON.stringify(v) })
+Promise.any([later("q", 1, true), later("won", 4)]).then(v => { any = v })
+Promise.any([Promise.reject(1), Promise.reject(2)]).catch(e => { none = e.name + e.errors })
+)JS");
+  // Collecting between the jobs must not lose any reaction.
+  for (int i = 0; i < 200; i++) {
+    require(f.runtime.drainJobs(1).ok, "promise jobs");
+    f.runtime.collectGarbage();
+  }
+  f.text("log", "a1 b1 c d1 b2 ");
+  f.text("all", "x,2,y");
+  f.text("empty", "0");
+  f.text("failed", "bad");
+  f.text("wrong", "TypeError");
+  f.text("race", "fast");
+  f.text("settled", "[{\"status\":\"fulfilled\",\"value\":1},"
+                    "{\"status\":\"rejected\",\"reason\":\"no\"}]");
+  f.text("any", "won");
+  f.text("none", "AggregateError1,2");
+}
+
+void typedArrays() {
+  Fixture f;
+  f.eval(R"JS(
+const limits = [new Int8Array([128]), new Uint8ClampedArray([-5, 1.5, 300]), new Int16Array([32768]),
+  new Uint16Array([-1]), new Int32Array([4294967295]), new Uint32Array([-1]), new Float32Array([0.25]),
+  new Float64Array([0.1])].join("|")
+const buffer = new ArrayBuffer(8)
+const bytes = new Uint8Array(buffer)
+const floats = new Float32Array(buffer)
+floats[0] = 1
+new Int16Array(buffer, 4, 1)[0] = -2
+bytes.subarray(1, 3).subarray(1)[0] = 7
+const shared = "" + bytes + (floats.buffer === buffer) + buffer.byteLength + floats.length
+const copy = bytes.slice(4, 6)
+copy[0] = 1
+const separate = bytes[4]
+const filled = "" + new Uint16Array(4).fill(258, 1, -1) + Int16Array.from([2, 4], x => x / 2)
+const kinds = "" + (floats instanceof Float32Array) + (floats instanceof Uint8Array) + floats.constructor.name
+let refused = 0
+for (const make of [() => new Float32Array(new ArrayBuffer(5)), () => new Int16Array(buffer, 1),
+  () => new Int16Array(buffer, 2, 4), () => new Float64Array(-1), () => bytes.set([1], 8)])
+  try { make() } catch { refused++ }
+let view = new Uint8Array([5, 6, 7]).subarray(1)
+)JS");
+  f.text("limits", "-128|0,2,255|-32768|65535|-1|4294967295|0.25|0.1");
+  f.text("shared", "0,0,7,63,254,255,0,0true82");
+  require(f.number("separate") == 254, "slice copies");
+  f.text("filled", "0,258,258,01,2");
+  f.text("kinds", "truefalseFloat32Array");
+  require(f.number("refused") == 5, "typed array bounds");
+  f.runtime.collectGarbage(); // The view alone keeps the elements.
+  f.eval("const viewed = \"\" + view");
+  f.text("viewed", "6,7");
+}
+
+void regexes() {
+  Fixture f;
+  f.eval(R"JS(
+const parsed = /^\s*(\w+)\s*=\s*(["'])((?:\\.|[^\\])*?)\2(?!x)/.exec(' key = "a\\"b" ')
+const found = [parsed[1], parsed[3], parsed.index, /b(x)?/.exec("ab")[1], /ж.€/i.test("ж😀€")].join()
+const cut = "a1b22c".split(/\d+/).join() + "a1b".split(/(\d)/).length + "abc".split(/(?:)/).length + "a,b".split(",", 1)
+const all = "a1b2".match(/\d/g).join("") + [..."a1b2".matchAll(/([a-z])\d/g)].map(m => m[1] + m.index).join("")
+const swapped = "John Smith".replace(/(\w+) (\w+)/, "$2 $1 $$ $&") + "a-b".replace(/-(\w)/g, (m, c, at) => c.toUpperCase() + at)
+const sticky = /b/y, global = /a/g
+const state = "" + sticky.test("ab") + global.test("aa") + global.lastIndex + global.test("aa") + global.test("aa") + global.lastIndex
+const made = new RegExp("[/]+", "gi")
+const text = made.source + made.flags + (made instanceof RegExp) + "xay".search(/A/i) + /^b$/m.test("a\nb")
+let bad = ""
+for (const pattern of ["(", ")", "[a", "(?<n>a)"]) { try { new RegExp(pattern) } catch (e) { bad += e.name[0] } }
+const six = 6
+const divided = six / 2 / 1 + (six) / 3 / 1
+if (six) /["'`(}]/.test("}") && (bad += "!")
+const quoted = `${"a/b".replace(/[/`}]/, "}")}`
+)JS");
+  f.text("found", "key,a\\\"b,0,,true");
+  f.text("cut", "a,b,c33a");
+  f.text("all", "12a0b2");
+  f.text("swapped", "Smith John $ John SmithaB1");
+  f.text("state", "falsetrue1truefalse0");
+  f.text("text", "[/]+gitrue1true");
+  f.text("bad", "SSSS!");
+  require(f.number("divided") == 5, "slashes still divide");
+  f.text("quoted", "a}b");
+  // A hopeless pattern runs out of steps, and long repeats out of memory.
+  f.eval(R"JS(
+const list = {a: 1}
+function heads(o) { let seen = ""; for (var k in o.x = 5, list) seen += k; for (var q = 1, z = 2; q < 2; q++) seen += z; return seen }
+function Failure(text) { this.message = text }
+Failure.prototype = Object.create(Error.prototype)
+Object.setPrototypeOf(Failure, Error)
+const old = heads({}) + (Object.getPrototypeOf(Failure) === Error) + (new Failure("no") instanceof Error) + new Failure("no").message
+const finite = "" + isFinite("12") + isFinite(1 / 0) + isFinite("x")
+)JS");
+  f.text("old", "a2truetrueno");
+  f.text("finite", "truefalsefalse");
+  f.evalFails("/(a+)+$/.test('a'.repeat(40) + 'b')", "endless backtracking");
+  f.evalFails("/(?:a|b)*/.test('a'.repeat(20000))", "regex beyond the heap");
+  f.eval("const after = /a/.test('a')");
+  require(f.boolean("after"), "regex works after a failure");
+}
+
+void symbols() {
+  Fixture f;
+  f.eval(R"JS(
+const a = Symbol("x"), b = Symbol("x"), bare = Symbol()
+const o = {[a]: 1, plain: 2}
+o[b] = 3
+Object.defineProperty(o, Symbol.for("d"), {value: 4, enumerable: true})
+let seen = ""
+for (const k in o) seen += k
+class Box { get [Symbol.toStringTag]() { return "Box" } static [a]() { return 7 } }
+const m = new Map([[a, 1], [b, 2]])
+const kinds = [typeof a, typeof bare, typeof Symbol, typeof Symbol.iterator, typeof "x", typeof ""].join()
+const equal = [a === a, a === b, a == "x", Symbol.for("q") === Symbol.for("q"), Symbol("1") === Symbol.for("1"), Symbol.iterator === Symbol.iterator].join()
+const stored = [o[a], o[b], o[Symbol.for("d")], a in o, bare in o, o.x === undefined, m.get(b), m.size].join()
+const listed = [seen, Object.keys(o), Object.getOwnPropertyNames(o), JSON.stringify(o), JSON.stringify({a, l: [a]})].join()
+const inClass = new Box()[Symbol.toStringTag] + Box[a]()
+const missing = Symbol.observable === undefined
+const cut = [["abcdef"], [1], [-3, 2], [1, 2], [2, -1], [9, 1], [1, NaN], [4, 9], [1, undefined]].slice(1).map(a => "abcdef".substr(...a)).join()
+const asin = Math.asin(1) * 2 === Math.PI && isNaN(Math.asin(2))
+)JS");
+  f.text("kinds", "symbol,symbol,function,symbol,string,string");
+  f.text("equal", "true,false,false,true,false,true");
+  f.text("stored", "1,3,4,true,false,true,2,2");
+  f.text("listed", "plain,plain,plain,{\"plain\":2},{\"l\":[null]}");
+  f.text("inClass", "Box7");
+  require(f.boolean("missing"), "unsupported symbols are undefined");
+  f.text("cut", "bcdef,de,bc,,,,ef,bcdef");
+  require(f.boolean("asin"), "Math.asin");
+}
+
+void proxiesAndReflect() {
+  Fixture f;
+  f.eval(R"JS(
+let log = []
+const flush = () => { const text = log.join(); log = []; return text }
+const traps = {
+  get(t, k, r) { log.push("get " + k); return Reflect.get(t, k, r) },
+  set(t, k, v, r) { log.push("set " + k); return Reflect.set(t, k, v, r) },
+  has(t, k) { log.push("has " + k); return k in t },
+  deleteProperty(t, k) { log.push("del " + k); return delete t[k] },
+  ownKeys(t) { log.push("keys"); return Reflect.ownKeys(t) }
+}
+const raw = {a: 1, get next() { return this.a + 1 }}, proxy = new Proxy(raw, traps)
+proxy.a += 4
+const read = [raw.a, proxy.next, "a" in proxy, Object.keys(proxy)].join()
+const trapped = flush()
+const removed = [delete proxy.a, raw.a, Object.keys(raw)].join()
+const list = new Proxy([3, 1, 2], traps)
+list.push(9)
+list[0] = 4
+const listed = [list.map(v => v * 2), list.length, Array.isArray(list), JSON.stringify(list), [...list.sort()]].join()
+flush()
+const child = Object.create(proxy)
+child.own = 1
+const inherited = [child.own, raw.own, flush()].join()
+class Box { constructor(v) { this.v = v } }
+const Made = new Proxy(Box, {construct: (t, args) => new t(args[0] + 1)})
+const twice = new Proxy((a, b) => a + b, {apply: (t, self, args) => 2 * t(...args)})
+const called = [new Made(1).v, new Made(1) instanceof Box, twice(1, 2), typeof twice].join()
+const revocable = Proxy.revocable({a: 1}, {})
+revocable.revoke()
+let revoked = false
+try { revocable.proxy.a } catch (error) { revoked = error instanceof TypeError }
+const loop = {}
+Object.setPrototypeOf(loop, new Proxy(loop, {}))
+let endless = false
+try { loop.missing } catch (error) { endless = true }
+const reflected = [Reflect.get({get g() { return this.v }}, "g", {v: 8}), Reflect.apply(Math.max, null, [1, 5]),
+  Reflect.construct(Box, [6]).v, Reflect.ownKeys({b: 1, [Symbol.for("s")]: 2}).length, Reflect.has({a: 1}, "b"), Reflect.isExtensible({})].join()
+)JS");
+  f.text("read", "5,6,true,a,next");
+  f.text("trapped", "get a,set a,get next,get a,has a,keys");
+  f.text("removed", "true,,next");
+  f.text("listed", "8,2,4,18,4,true,[4,1,2,9],1,2,4,9");
+  f.text("inherited", "1,,set own");
+  f.text("called", "2,true,6,function");
+  require(f.boolean("revoked"), "a revoked proxy throws");
+  require(f.boolean("endless"), "a proxy in its own prototype chain throws");
+  f.text("reflected", "8,5,6,2,false,true");
+}
+
+void iterators() {
+  Fixture f;
+  f.eval(R"JS(
+class Range {
+  constructor(n) { this.n = n }
+  [Symbol.iterator]() { let i = 0; return {next: () => ({value: i, done: i++ >= this.n})} }
+}
+const range = new Range(4)
+let sum = 0
+for (const v of new Range(1e9)) { if (v > 3) break; sum += v }
+const [first, , third, fourth, fifth = "none"] = range
+const used = [sum, [...range], Math.max(...range), new Set(range).size, Array.from(range, v => v * v), first, third, fifth].join()
+const keys = new Map([["a", 1], ["b", 2]]).keys()
+const stepped = [keys.next().value, [...keys], [5].values().next().done, [].values().next().done, [..."ab"[Symbol.iterator]()]].join()
+let refused = 0
+for (const run of [() => [...{}], () => { for (const v of 5); }, () => { const [v] = {} }])
+  try { run() } catch (error) { refused += error instanceof TypeError }
+const mark = Symbol("m")
+const own = [Object.getOwnPropertySymbols({[mark]: 1, k: 2})[0] === mark, Object.isExtensible({}), Object.isExtensible(1)].join()
+)JS");
+  f.text("used", "6,0,1,2,3,3,4,0,1,4,9,0,2,none");
+  f.text("stepped", "a,b,false,true,a,b");
+  require(f.number("refused") == 3, "values without an iterator are refused");
+  f.text("own", "true,true,false");
+}
+
+void weakMapsReleaseKeys() {
+  Fixture f;
+  f.eval(R"JS(
+const weak = new WeakMap(), seen = new WeakSet(), key = {}
+weak.set(key, "kept")
+seen.add(key)
+function fill() { for (let i = 0; i < 50; i++) { const o = {}; weak.set(o, "value " + i + " of the weak map"); seen.add(o) } }
+const kept = () => [weak.get(key), seen.has(key), weak.has({}), Object.keys(key).length].join()
+let result
+function check() { result = kept() }
+)JS");
+  const auto call = [&](const char *name) {
+    require(f.runtime.callIfFunction(name, nullptr, 0, nullptr).ok, name);
+  };
+  call("fill");
+  f.runtime.collectGarbage();
+  const size_t before = f.runtime.memoryStats().heapUsedBytes;
+  for (int i = 0; i < 20; i++)
+    call("fill");
+  f.runtime.collectGarbage();
+  require(f.runtime.memoryStats().heapUsedBytes <= before + 256, "weak entries die with their keys");
+  call("check");
+  f.text("result", "kept,true,false,0");
+}
+
+void labelsAndPropertyWrites() {
+  Fixture f;
+  f.eval(R"JS(
+let path = ""
+outer: for (let i = 0; i < 4; i++) {
+  for (const j of [0, 1, 2]) {
+    if (j === 2) continue outer
+    if (i === 2) break outer
+    path += i + "" + j + " "
+  }
+}
+block: { path += "in "; if (path) break block; path += "never" }
+again: for (;;) switch (path.length) { case 99: continue again; default: break again }
+let reads = 0
+const counted = {get x() { reads++; return 1 }, set x(v) {}}
+counted.x = 1
+counted["x"] = 1
+const afterWrites = reads
+counted.x += 1
+const array = [1, 2, 3]
+for (const i in array) array[i] *= 2
+const indexed = [afterWrites, reads, array, array["1"], "abc"["2"]].join()
+)JS");
+  f.text("path", "00 01 10 11 in ");
+  f.text("indexed", "0,1,2,4,6,4,c");
+  Fixture broken;
+  broken.evalFails("[] = [] = (n) => n)", "a failing nested pattern ends");
+}
+
+void patternDefaultsAndTaggedTemplates() {
+  Fixture f;
+  f.eval(R"JS(
+let runs = 0
+const make = () => { runs++; return {z: runs} }
+const inner = ({a: {z} = make()} = {}) => z
+const nested = [inner(), inner({a: {z: 9}}), inner({}), runs].join()
+function mixed(first = () => 7, {s: n = {}, p: i = []} = {}, [x, y] = [1, 2]) { return JSON.stringify([first(), n, i, x, y]) }
+const parameters = mixed() + mixed(() => 1, {s: 1}, "ab")
+const {a: {b, c: [d = 4, {e} = {e: 9}] = []} = {b: 1}} = {}
+let g, h
+[[g] = [6], {h} = {h: 7}] = [[5]]
+let looped = ""
+for (const [k, {v} = {v: "-"}] of [["a", {v: 1}], ["b"]]) looped += k + v
+const taken = [b, d, e, g, h, looped].join()
+let refused = false
+try { (({a: {b}}) => b)({}) } catch (error) { refused = error instanceof TypeError }
+
+const mark = Symbol("m"), at = "k"
+const pick = ({[at + 1]: x = 5, [mark]: y, ...others}) => [x, y, Object.keys(others)].join()
+const {[1]: second, ["len" + "gth"]: size} = [7, 8]
+let assigned
+;({[at]: assigned} = {k: 3})
+const computed = [pick({k1: 1, [mark]: 2, z: 3}), pick({}), second, size, assigned].join()
+const proto = Object.getPrototypeOf({}), has = (o, k) => Object.prototype.hasOwnProperty.call(o, k)
+const builtIn = [has(proto, "constructor"), has(Array.prototype, "push"), has(proto, "push"), has({}, "constructor"), has([], "push")].join()
+const source = {get twice() { return this.v * 2 }, v: 4, [mark]: "m"}
+const copy = Object.create({p: 1}, Object.getOwnPropertyDescriptors(source))
+copy.v = 5
+const copied = [copy.twice, source.twice, copy.p, copy[mark], Object.keys(copy)].join()
+
+const show = (strings, ...values) => JSON.stringify([strings, strings.raw, values])
+const holder = {n: 3, tag(strings, value) { return this.n + strings[0] + value }}
+const tagged = show`a${1}\n${{x: 2}}` + show`` + holder.tag`k${1}`
+const raw = String.raw`(\d+)\n${1 + 1}\unicode`
+const same = () => (strings => strings)`x${1}y`
+const cached = same() === same() && same() !== (strings => strings)`x${1}y`
+)JS");
+  f.text("nested", "1,9,2,2");
+  f.text("parameters", "[7,{},[],1,2][1,1,[],\"a\",\"b\"]");
+  f.text("taken", "1,4,9,5,7,a1b-");
+  require(f.boolean("refused"), "a missing nested value without a default");
+  f.text("computed", "1,2,z,5,,,8,2,3");
+  f.text("builtIn", "true,true,false,false,false");
+  f.text("copied", "10,8,1,m,twice,v");
+  f.text("tagged", R"([["a","\n",""],["a","\\n",""],[1,{"x":2}]][[""],[""],[]]3k1)");
+  f.text("raw", "(\\d+)\\n2\\unicode");
+  require(f.boolean("cached"), "a tagged template keeps its strings");
+}
+
+void objectKeysAndHelpers() {
+  Fixture f;
+  f.eval(R"JS(
+const a = {}, b = {}
+const map = new Map([[a, 1], [b, 2], ["text", 3]])
+map.set(a, 4).set(Math.max, 5)
+const found = [map.get(a), map.get(b), map.get({}), map.get("text"), map.get(Math.max), map.size].join()
+const removed = "" + map.delete(b) + map.delete(b) + map.has(b) + ([...map.keys()][0] === a)
+const hidden = new WeakMap()
+class Point { constructor(x) { hidden.set(this, x) } get x() { return hidden.get(this) } }
+const weak = "" + new Point(1).x + new Point(2).x + new WeakSet([a]).has(a) + new WeakSet([a]).has(b)
+const called = "a-b-c".replaceAll("-", (match, at, text) => match + at + text.length) + "ab".replace("", () => "x")
+const same = "" + Object.is(NaN, NaN) + Object.is(0, -0) + Object.is(a, a)
+const frozen = Object.freeze(a) === a
+const getter = Object.getOwnPropertyDescriptor({ get v() { return 1 } }, "v")
+const item = Object.getOwnPropertyDescriptor([7], 0)
+const described = typeof getter.get + item.value + item.enumerable + Object.getOwnPropertyDescriptor(a, "no")
+let listed = ""
+let bare
+for (const key in listed += "k", {p: 1, q: 2}) listed += key
+for (bare in listed += "-", {r: 1}) listed += bare
+const rest = Math.log10(1000) + ["b", "c", "a"].sort((x, y) => x.localeCompare(y)).join("") + [null, 1, undefined].join()
+const names = SyntaxError.name + ReferenceError.name
+)JS");
+  f.text("found", "4,2,,3,5,4");
+  f.text("removed", "truefalsefalsetrue");
+  f.text("weak", "12truefalse");
+  f.text("called", "a-15b-35cxab");
+  f.text("same", "truefalsetrue");
+  require(f.boolean("frozen"), "Object.freeze returns its argument");
+  f.text("described", "function7trueundefined");
+  f.text("rest", "3abc,1,");
+  f.text("listed", "kpq-r"); // Terser moves statements into the loop head.
+  f.text("names", "SyntaxErrorReferenceError");
 }
 
 void standardMethods() {
@@ -878,6 +1526,8 @@ void pendingPromiseFromEventCallback() {
               fixture.runtime.objectSet(event, "x", fixture.runtime.number(8)) &&
               fixture.runtime.objectSet(event, "y", fixture.runtime.number(152)),
           "touch event");
+  require(fixture.runtime.retain(event) != PocketInkJS::kInvalidRoot,
+          "touch event is kept for the second touch");
   bool called = false;
   const PocketInkJS::RunResult result =
       fixture.runtime.callIfFunction("onTouchDown", &event, 1, &called);
@@ -1503,6 +2153,12 @@ int main() {
   chainedAwait();
   literalsAndArrayLength();
   skippedCode();
+  closures();
+  hoisting();
+  prototypes();
+  classes();
+  collectionDuringLoops();
+  emptyCollectionsAndBudget();
   enumeration();
   sharedStrings();
   collectionThreshold();
@@ -1511,6 +2167,17 @@ int main() {
   minifiedCode();
   operatorPrecedence();
   standardMethods();
+  finallyAndCatch();
+  promiseBranches();
+  typedArrays();
+  symbols();
+  proxiesAndReflect();
+  iterators();
+  weakMapsReleaseKeys();
+  labelsAndPropertyWrites();
+  patternDefaultsAndTaggedTemplates();
+  objectKeysAndHelpers();
+  regexes();
   stringGrowthAndAliasing();
   promisesAndAsync();
   pendingAwaitAndLimits();
