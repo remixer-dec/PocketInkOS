@@ -7,6 +7,7 @@
 // PocketInkJS is distributed as a part of PocketInkOS (https://github.com/remixer-dec/PocketInkOS)
 // under CC BY-NC-SA 4.0 License: https://creativecommons.org/licenses/by-nc-sa/4.0
 
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -101,14 +102,24 @@ struct Options {
   /// Maximum cached lexer tokens; rounded down to a power of two. Zero disables
   /// caching. Entries live in the caller-owned workspace, not internal RAM.
   uint16_t maxCachedTokens = 128;
+  /// Maximum remembered block ends, which let skipped code be stepped over
+  /// without parsing it again; rounded down to a power of two. Zero disables
+  /// this. Entries take 12 bytes each in the caller-owned workspace.
+  uint16_t maxSkipSpans = 64;
   /// Maximum nested JavaScript/native calls.
   uint8_t maxCallDepth = 12;
   /// Maximum arguments accepted by one call expression.
   uint8_t maxCallArguments = 16;
   /// Maximum cached modules, including the entry module.
   uint8_t maxModules = 16;
-  /// Maximum nested parser structures.
+  /// Maximum nested parser structures within one script call.
   uint8_t maxParseDepth = 32;
+  /// Native stack one top-level execution may use before nesting fails with a
+  /// script error. Zero leaves only the call and parse depth limits.
+  uint32_t maxNativeStackBytes = 0;
+  /// Bytes allocated between garbage collections. Collection happens earlier
+  /// when free memory is short, and after every top-level evaluation.
+  uint32_t maxGarbageBytes = 32U * 1024U;
   /// Instruction budget reset for each top-level execution.
   uint32_t maxSteps = 120000;
   /// Maximum source bytes accepted for one imported module.
@@ -258,6 +269,69 @@ inline double numberOf(Value value) {
 
 inline size_t align8(size_t value) { return (value + 7U) & ~size_t(7U); }
 
+inline int hexDigit(char c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+inline void appendUtf8(uint32_t code, char *out, size_t &written) {
+  if (code > 0x10ffffU || (code >= 0xd800U && code < 0xe000U))
+    code = 0xfffdU; // A lone surrogate has no UTF-8 form.
+  if (code <= 0x7fU) {
+    out[written++] = static_cast<char>(code);
+    return;
+  }
+  if (code <= 0x7ffU) {
+    out[written++] = static_cast<char>(0xc0U | (code >> 6U));
+  } else {
+    if (code <= 0xffffU) {
+      out[written++] = static_cast<char>(0xe0U | (code >> 12U));
+    } else {
+      out[written++] = static_cast<char>(0xf0U | (code >> 18U));
+      out[written++] = static_cast<char>(0x80U | ((code >> 12U) & 0x3fU));
+    }
+    out[written++] = static_cast<char>(0x80U | ((code >> 6U) & 0x3fU));
+  }
+  out[written++] = static_cast<char>(0x80U | (code & 0x3fU));
+}
+
+/// Decodes the escape whose four hex digits start at text[position], joining a
+/// UTF-16 surrogate pair into one character. Writes up to four UTF-8 bytes and
+/// moves position past the escape; returns false when it is malformed.
+inline bool decodeUnicodeEscape(const char *text, size_t &position, size_t end,
+                                char *out, size_t &written) {
+  auto unit = [text, end](size_t at, uint32_t &value) {
+    if (at > end || end - at < 4U)
+      return false;
+    value = 0;
+    for (size_t i = at; i < at + 4U; i++) {
+      const int digit = hexDigit(text[i]);
+      if (digit < 0)
+        return false;
+      value = value * 16U + static_cast<uint32_t>(digit);
+    }
+    return true;
+  };
+  uint32_t code = 0;
+  if (!unit(position, code))
+    return false;
+  position += 4U;
+  uint32_t low = 0;
+  if (code >= 0xd800U && code < 0xdc00U && end - position >= 6U &&
+      text[position] == '\\' && text[position + 1U] == 'u' &&
+      unit(position + 2U, low) && low >= 0xdc00U && low < 0xe000U) {
+    code = 0x10000U + ((code - 0xd800U) << 10U) + (low - 0xdc00U);
+    position += 6U;
+  }
+  appendUtf8(code, out, written);
+  return true;
+}
+
 inline uint32_t toUint32(double value) {
   if (!std::isfinite(value) || value == 0.0) {
     return 0;
@@ -304,6 +378,7 @@ struct BlockHeader {
   uint32_t size = 0;
   BlockKind kind = BlockKind::Free;
   uint8_t marked = 0;
+  // Source: imported module. String: stored somewhere, so appends must copy.
   uint16_t reserved = 0;
 };
 
@@ -450,6 +525,13 @@ struct LexerCacheEntry {
   uint8_t reserved[6] = {};
 };
 static_assert(sizeof(LexerCacheEntry) == 40U);
+
+// Where the closing brace of an already parsed block is.
+struct SkipSpan {
+  uint32_t source = 0;
+  uint32_t begin = 0;
+  uint32_t end = 0;
+};
 
 enum class BuiltinObject : uint8_t {
   Math,
@@ -783,9 +865,10 @@ public:
   Value objectGet(Value object, const char *key, size_t keyLength) const;
   /// Returns the number of own properties stored on an object.
   size_t objectPropertyCount(Value object) const;
-  /// Enumerates one own key/value pair by insertion order.
-  bool objectPropertyAt(Value object, size_t index, Value *key,
-                        Value *value) const;
+  /// Steps through own properties in insertion order. Start with cursor 0;
+  /// returns false after the last property.
+  bool nextProperty(Value object, uint32_t &cursor, Value *key,
+                    Value *value) const;
 
   /// Installs native callbacks or constant values at dotted global paths.
   bool bind(const char *path, NativeFunction function,
@@ -833,6 +916,9 @@ public:
   Value parseJsonPromise(Value text);
   /// Runs at most maximum queued promise reactions.
   RunResult drainJobs(size_t maximum = 8);
+  /// Reports whether promise handlers are ready to run. An awaitPending host
+  /// returns true once this holds, so chained promises can make progress.
+  bool hasPendingJobs();
   /// Returns workspace capacity, live heap use, peak use, and binding count.
   MemoryStats memoryStats() const;
   /// Borrows temporary workspace memory with automatic scope cleanup.
@@ -878,6 +964,7 @@ private:
   };
 
   static constexpr size_t kLookupCacheEntries = 4;
+  static constexpr uint32_t kSmallBlockBytes = 64;
 
   uint8_t *workspace_ = nullptr;
   size_t workspaceBytes_ = 0;
@@ -889,11 +976,15 @@ private:
   uint8_t *hostRootUsed_ = nullptr;
   uint32_t *gcWork_ = nullptr;
   detail::LexerCacheEntry *lexerCache_ = nullptr;
+  detail::SkipSpan *skipSpans_ = nullptr;
   uint8_t *heap_ = nullptr;
   uint32_t heapCapacity_ = 0;
   uint32_t heapUsed_ = 0;
   uint32_t peakHeapUsed_ = 0;
   uint32_t allocationDebt_ = 0;
+  // Next-fit search positions for small and large blocks. Kept apart so a large
+  // request does not step over the holes that small ones can still use.
+  uint32_t allocationCursor_[2] = {8, 8};
   uint32_t promiseJobHead_ = 0;
   uint32_t promiseJobTail_ = 0;
   uint32_t moduleHead_ = 0;
@@ -907,8 +998,10 @@ private:
   uint16_t frameBase_ = 0;
   uint16_t scopeDepth_ = 0;
   uint16_t lexerCacheMask_ = 0;
+  uint16_t skipSpanMask_ = 0;
   uint8_t callDepth_ = 0;
   uint8_t parseDepth_ = 0;
+  uintptr_t stackBase_ = 0;
   uint8_t moduleCount_ = 0;
   uint32_t stepsRemaining_ = 0;
   uint32_t randomState_ = 0x91e10da5U;
@@ -926,10 +1019,23 @@ private:
   bool ready_ = false;
   bool running_ = false;
   bool hasFreeBlocks_ = false;
+  bool hasAdoptedPromises_ = false;
   mutable BindingCacheEntry bindingCache_[kLookupCacheEntries] = {};
   mutable PropertyCacheEntry propertyCache_[kLookupCacheEntries] = {};
 
   void initializeWorkspace();
+  static uintptr_t stackAddress() {
+    return reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  }
+  void beginExecution() {
+    running_ = true;
+    stackBase_ = stackAddress();
+  }
+  bool nativeStackExhausted() const {
+    // Stacks grow downward on every supported target.
+    return options_.maxNativeStackBytes != 0 &&
+           stackBase_ - stackAddress() > options_.maxNativeStackBytes;
+  }
   void clearError() {
     error_ = Error{};
     failureKind_ = detail::ErrorKind::Error;
@@ -965,15 +1071,25 @@ private:
   bool validOffset(uint32_t offset, detail::BlockKind expected) const;
   uint32_t allocateBlock(detail::BlockKind kind, size_t payloadBytes,
                          bool reportOutOfMemory = true);
+  uint32_t findFreeBlock(uint32_t from, uint32_t wanted);
   void collectGarbageIfNeeded() {
-    if (allocationDebt_ != 0)
+    // A nearly full heap lowers the threshold, so garbage never takes more than
+    // a quarter of the free tail away from the next callback.
+    const uint32_t headroom = (heapCapacity_ - heapUsed_) / 4U;
+    if (allocationDebt_ > (options_.maxGarbageBytes < headroom
+                               ? options_.maxGarbageBytes
+                               : headroom))
       collectGarbage();
   }
-  void clearLexerCache() {
+  void clearSourceCaches() {
     if (lexerCache_ != nullptr) {
       const size_t count = static_cast<size_t>(lexerCacheMask_) + 1U;
       for (size_t i = 0; i < count; i++)
         lexerCache_[i] = detail::LexerCacheEntry{};
+    }
+    if (skipSpans_ != nullptr) {
+      for (size_t i = 0; i <= skipSpanMask_; i++)
+        skipSpans_[i] = detail::SkipSpan{};
     }
   }
   void *allocateScratch(ScratchLease &lease, size_t bytes, size_t alignment);
@@ -1020,6 +1136,7 @@ private:
 
   int findBinding(NameRef name) const;
   bool defineBinding(NameRef name, Value value, bool constant);
+  bool defineVariable(NameRef name, const Value *value);
   bool assignBinding(size_t index, Value value);
   Value builtinGlobal(NameRef name) const;
   detail::ModulePayload *moduleForSource(uint32_t source);
@@ -1036,7 +1153,11 @@ private:
   uint16_t enterScope();
   void leaveScope(uint16_t marker);
 
-  int findProperty(Value object, const char *key, size_t keyLength) const;
+  // On a miss, lastProperty receives the end of the list for appendProperty.
+  int findProperty(Value object, const char *key, size_t keyLength,
+                   uint32_t *lastProperty = nullptr) const;
+  bool appendProperty(Value object, uint32_t lastProperty, Value key,
+                      Value value);
   detail::PropertyPayload *propertyPayload(uint32_t offset) {
     return static_cast<detail::PropertyPayload *>(payload(offset));
   }
@@ -1068,6 +1189,8 @@ private:
   detail::PromisePayload *promisePayload(Value promise);
   const detail::PromisePayload *promisePayload(Value promise) const;
   Value awaitValue(Value value);
+  void refreshAdoptedPromises();
+  size_t runJobs(size_t maximum);
   bool queuePromiseReaction(Value promise);
   bool adoptPromise(Value promise, Value result, bool rejected);
   Value promiseThen(Value promise, Value onFulfilled, Value onRejected);
@@ -1085,15 +1208,54 @@ private:
   int compare(Value left, Value right) const;
   Value concatenate(Value left, Value right);
   bool appendStringAssignment(Value left, Value right, Value *result);
-  size_t valueReferenceCount(Value target, size_t limit) const;
+  // Every place that stores a value passes it through share(). Only the target
+  // of a string += then clears the mark, which makes later appends in place.
+  Value share(Value value) {
+    if (detail::tagOf(value) == detail::Tag::String)
+      header(static_cast<uint32_t>(detail::payloadOf(value)))->reserved = 1;
+    return value;
+  }
+  void claimString(Value value) {
+    if (detail::tagOf(value) == detail::Tag::String)
+      header(static_cast<uint32_t>(detail::payloadOf(value)))->reserved = 0;
+  }
 
+  // Keeps in-place string appends from changing a value that the evaluator is
+  // holding while other script code runs.
+  class PinScope {
+  public:
+    explicit PinScope(Runtime &runtime)
+        : runtime_(runtime), rootStart_(runtime.temporaryRootCount_) {}
+    ~PinScope() { runtime_.temporaryRootCount_ = rootStart_; }
+    PinScope(const PinScope &) = delete;
+    PinScope &operator=(const PinScope &) = delete;
+
+    void add(Value value) {
+      if (detail::tagOf(value) != detail::Tag::String)
+        return;
+      if (runtime_.temporaryRootCount_ < runtime_.options_.maxTemporaryRoots) {
+        runtime_.temporaryRoots_[runtime_.temporaryRootCount_++] = value;
+      } else {
+        // Root table full: force the next append to copy instead.
+        runtime_.share(value);
+      }
+    }
+
+  private:
+    Runtime &runtime_;
+    uint16_t rootStart_;
+  };
   bool pushRoot(Value value);
   void popRoots(uint16_t count);
-  void markOffset(uint32_t offset, uint32_t &workCount, bool &overflow);
-  void markValue(Value value, uint32_t &workCount, bool &overflow);
+  void markOffset(uint32_t offset, uint32_t &workCount, uint32_t &rescan);
+  void markValue(Value value, uint32_t &workCount, uint32_t &rescan);
 
   Value jsonParse(StringView json);
   Value jsonStringify(Value value);
+  // Object members with these values are left out; arrays show them as null.
+  bool jsonOmits(Value value) const {
+    return isUndefined(value) || typeOf(value) == ValueType::Function;
+  }
   size_t jsonMeasure(Value value, uint32_t *parents, size_t depth, bool &ok);
   char *jsonWrite(Value value, char *out, uint32_t *parents, size_t depth,
                   bool &ok);
@@ -1184,20 +1346,29 @@ inline void Runtime::initializeWorkspace() {
       static_cast<uint8_t *>(take(sizeof(uint8_t) * options_.maxHostRoots));
   gcWork_ = static_cast<uint32_t *>(
       take(sizeof(uint32_t) * options_.maxGcWork));
-  uint16_t lexerCacheCount = 0;
-  if (options_.maxCachedTokens > 0) {
-    lexerCacheCount = 1;
-    while (lexerCacheCount <= options_.maxCachedTokens / 2U) {
-      lexerCacheCount = static_cast<uint16_t>(lexerCacheCount * 2U);
-    }
+  auto powerOfTwo = [](uint16_t limit) {
+    uint16_t count = limit > 0 ? 1 : 0;
+    while (count != 0 && count <= limit / 2U)
+      count = static_cast<uint16_t>(count * 2U);
+    return count;
+  };
+  const uint16_t lexerCacheCount = powerOfTwo(options_.maxCachedTokens);
+  if (lexerCacheCount > 0) {
     lexerCache_ = static_cast<detail::LexerCacheEntry *>(
         take(sizeof(detail::LexerCacheEntry) * lexerCacheCount));
     lexerCacheMask_ = static_cast<uint16_t>(lexerCacheCount - 1U);
   }
+  const uint16_t skipSpanCount = powerOfTwo(options_.maxSkipSpans);
+  if (skipSpanCount > 0) {
+    skipSpans_ = static_cast<detail::SkipSpan *>(
+        take(sizeof(detail::SkipSpan) * skipSpanCount));
+    skipSpanMask_ = static_cast<uint16_t>(skipSpanCount - 1U);
+  }
   if (bindings_ == nullptr || natives_ == nullptr ||
       temporaryRoots_ == nullptr || hostRoots_ == nullptr ||
       hostRootUsed_ == nullptr || gcWork_ == nullptr ||
-      (lexerCacheCount > 0 && lexerCache_ == nullptr) || cursor >= end ||
+      (lexerCacheCount > 0 && lexerCache_ == nullptr) ||
+      (skipSpanCount > 0 && skipSpans_ == nullptr) || cursor >= end ||
       end - cursor < 512 || end - cursor > UINT32_MAX) {
     bindings_ = nullptr;
     setError(ErrorCode{2}, nullptr, 0);
@@ -1271,8 +1442,8 @@ inline Value Runtime::makeError(detail::ErrorKind kind, Value message) {
   if (offset == 0)
     return undefined();
   auto *data = static_cast<detail::ErrorPayload *>(payload(offset));
-  data->name = name;
-  data->message = text;
+  data->name = share(name);
+  data->message = share(text);
   return detail::boxed(detail::Tag::Error, offset);
 }
 
@@ -1393,66 +1564,61 @@ inline uint32_t Runtime::allocateBlock(detail::BlockKind kind,
   const size_t wantedSize = detail::align8(
       sizeof(detail::BlockHeader) + payloadBytes);
   const uint32_t wanted = static_cast<uint32_t>(wantedSize);
-  auto recordAllocation = [this, wanted]() {
-    allocationDebt_ =
-        allocationDebt_ > UINT32_MAX - wanted
-            ? UINT32_MAX
-            : static_cast<uint32_t>(allocationDebt_ + wanted);
-  };
-
-  if (hasFreeBlocks_) {
-    bool sawFreeBlock = false;
-    for (uint32_t offset = 8; offset < heapUsed_;) {
-      detail::BlockHeader *candidate = header(offset);
-      if (candidate->size < sizeof(detail::BlockHeader) ||
-          candidate->size > heapUsed_ - offset) {
-        setError(ErrorCode{5}, nullptr, 0);
-        return 0;
-      }
-      const uint32_t oldSize = candidate->size;
-      if (candidate->kind == detail::BlockKind::Free) {
-        sawFreeBlock = true;
-      }
-      if (candidate->kind == detail::BlockKind::Free && oldSize >= wanted) {
-        const uint32_t remainder = oldSize - wanted;
-        candidate->size = wanted;
-        candidate->kind = kind;
-        candidate->marked = 0;
-        candidate->reserved = 0;
-        std::memset(payload(offset), 0, wanted - sizeof(*candidate));
-        if (remainder >= detail::align8(sizeof(detail::BlockHeader) + 8U)) {
-          detail::BlockHeader *tail = header(offset + wanted);
-          *tail = detail::BlockHeader{};
-          tail->size = remainder;
-          hasFreeBlocks_ = true;
-        } else {
-          candidate->size = oldSize;
-        }
-        recordAllocation();
-        return offset;
-      }
-      offset += oldSize;
-    }
-    hasFreeBlocks_ = sawFreeBlock;
-  }
-
-  if (wanted > heapCapacity_ - heapUsed_) {
+  uint32_t &cursor = allocationCursor_[wanted > kSmallBlockBytes ? 1 : 0];
+  const bool fitsTail = wanted <= heapCapacity_ - heapUsed_;
+  uint32_t offset = hasFreeBlocks_ ? findFreeBlock(cursor, wanted) : 0;
+  if (offset == 0 && !fitsTail && hasFreeBlocks_)
+    offset = findFreeBlock(8, wanted); // Retry the holes behind the cursor.
+  if (offset == 0 && !fitsTail) {
     if (reportOutOfMemory)
       setError(ErrorCode{4}, nullptr, 0);
     return 0;
   }
-  const uint32_t offset = heapUsed_;
-  detail::BlockHeader *created = header(offset);
-  *created = detail::BlockHeader{};
-  created->size = wanted;
-  created->kind = kind;
-  std::memset(payload(offset), 0, wanted - sizeof(*created));
-  heapUsed_ += wanted;
-  if (heapUsed_ > peakHeapUsed_) {
-    peakHeapUsed_ = heapUsed_;
+
+  if (offset != 0) {
+    detail::BlockHeader *block = header(offset);
+    const uint32_t remainder = block->size - wanted;
+    if (remainder >= detail::align8(sizeof(detail::BlockHeader) + 8U)) {
+      detail::BlockHeader *tail = header(offset + wanted);
+      *tail = detail::BlockHeader{};
+      tail->size = remainder;
+      block->size = wanted;
+    }
+    block->kind = kind;
+    block->marked = 0;
+    block->reserved = 0;
+    cursor = offset + block->size;
+  } else {
+    offset = heapUsed_;
+    detail::BlockHeader *created = header(offset);
+    *created = detail::BlockHeader{};
+    created->size = wanted;
+    created->kind = kind;
+    heapUsed_ += wanted;
+    if (heapUsed_ > peakHeapUsed_)
+      peakHeapUsed_ = heapUsed_;
+    cursor = heapUsed_;
   }
-  recordAllocation();
+  std::memset(payload(offset), 0, wanted - sizeof(detail::BlockHeader));
+  allocationDebt_ = allocationDebt_ > UINT32_MAX - wanted
+                        ? UINT32_MAX
+                        : allocationDebt_ + wanted;
   return offset;
+}
+
+inline uint32_t Runtime::findFreeBlock(uint32_t from, uint32_t wanted) {
+  for (uint32_t offset = from; offset < heapUsed_;) {
+    const detail::BlockHeader *block = header(offset);
+    if (block->size < sizeof(detail::BlockHeader) ||
+        block->size > heapUsed_ - offset) {
+      setError(ErrorCode{5}, nullptr, 0);
+      return 0;
+    }
+    if (block->kind == detail::BlockKind::Free && block->size >= wanted)
+      return offset;
+    offset += block->size;
+  }
+  return 0;
 }
 
 inline Runtime::ScratchLease Runtime::leaseScratch() {
@@ -1541,6 +1707,7 @@ inline size_t Runtime::scratchAvailable() const {
 
 inline void Runtime::coalesceFreeBlocks() {
   hasFreeBlocks_ = false;
+  allocationCursor_[0] = allocationCursor_[1] = 8;
   uint32_t offset = 8;
   while (offset < heapUsed_) {
     detail::BlockHeader *block = header(offset);
@@ -1766,6 +1933,15 @@ inline double Runtime::toNumber(Value value) const {
     const double parsed = std::strtod(text.data, &end);
     return end == text.data ? std::numeric_limits<double>::quiet_NaN() : parsed;
   }
+  case ValueType::Object: {
+    const uint32_t offset = static_cast<uint32_t>(detail::payloadOf(value));
+    if (detail::tagOf(value) == detail::Tag::Date &&
+        validOffset(offset, detail::BlockKind::Date)) {
+      return static_cast<const detail::DatePayload *>(payload(offset))
+          ->milliseconds;
+    }
+    return std::numeric_limits<double>::quiet_NaN();
+  }
   default:
     return std::numeric_limits<double>::quiet_NaN();
   }
@@ -1809,8 +1985,11 @@ inline size_t Runtime::formatDepth(Value value, char *out, size_t outSize,
     } else if (std::isinf(numeric)) {
       append(numeric < 0 ? "-Infinity" : "Infinity", numeric < 0 ? 9 : 8);
     } else {
-      const int length = std::snprintf(numberText, sizeof(numberText), "%.15g",
-                                       numeric);
+      // Integers print in full below 1e21, as in JavaScript.
+      const double magnitude = std::fabs(numeric);
+      const int length = std::snprintf(
+          numberText, sizeof(numberText),
+          magnitude >= 1e15 && magnitude < 1e21 ? "%.0f" : "%.15g", numeric);
       if (length > 0) {
         append(numberText, static_cast<size_t>(length));
       }
@@ -2149,7 +2328,7 @@ inline bool Runtime::arraySet(Value array, size_t index, Value value) {
   detail::CollectionPayload *owner = collection(array);
   detail::ValuesPayload *values =
       owner != nullptr ? valuesPayload(owner->values) : nullptr;
-  if (owner == nullptr || index > UINT32_MAX) {
+  if (owner == nullptr || index >= UINT32_MAX) {
     setError(ErrorCode{9}, nullptr, 0);
     return false;
   }
@@ -2163,7 +2342,7 @@ inline bool Runtime::arraySet(Value array, size_t index, Value value) {
   while (values->length <= index) {
     items[values->length++] = undefined();
   }
-  items[index] = value;
+  items[index] = share(value);
   return true;
 }
 
@@ -2213,7 +2392,8 @@ inline bool Runtime::collectionRemoveAt(Value collectionValue, size_t index,
 }
 
 inline int Runtime::findProperty(Value object, const char *key,
-                                 size_t keyLength) const {
+                                 size_t keyLength,
+                                 uint32_t *lastProperty) const {
   const detail::Tag tag = detail::tagOf(object);
   if ((tag != detail::Tag::Object && tag != detail::Tag::Map) ||
       key == nullptr) {
@@ -2247,6 +2427,7 @@ inline int Runtime::findProperty(Value object, const char *key,
       return static_cast<int>(cached.property);
     }
   }
+  uint32_t last = 0;
   uint32_t current = objectData->firstProperty;
   while (current != 0 && validOffset(current, detail::BlockKind::Property)) {
     const detail::PropertyPayload *property = propertyPayload(current);
@@ -2256,9 +2437,31 @@ inline int Runtime::findProperty(Value object, const char *key,
       cached = PropertyCacheEntry{objectOffset, objectData->reserved, current};
       return static_cast<int>(current);
     }
+    last = current;
     current = property->next;
   }
+  if (lastProperty != nullptr)
+    *lastProperty = last;
   return 0;
+}
+
+inline bool Runtime::appendProperty(Value object, uint32_t lastProperty,
+                                    Value key, Value value) {
+  const uint32_t offset = allocateBlock(detail::BlockKind::Property,
+                                        sizeof(detail::PropertyPayload));
+  if (offset == 0)
+    return false;
+  detail::PropertyPayload *property = propertyPayload(offset);
+  property->key = share(key);
+  property->value = share(value);
+  if (lastProperty != 0) {
+    propertyPayload(lastProperty)->next = offset;
+  } else {
+    static_cast<detail::ObjectPayload *>(
+        payload(static_cast<uint32_t>(detail::payloadOf(object))))
+        ->firstProperty = offset;
+  }
+  return true;
 }
 
 inline bool Runtime::objectSet(Value object, const char *key, size_t keyLength,
@@ -2269,30 +2472,17 @@ inline bool Runtime::objectSet(Value object, const char *key, size_t keyLength,
     setError(ErrorCode{10}, nullptr, 0);
     return false;
   }
-  const int existing = findProperty(object, key, keyLength);
+  uint32_t lastProperty = 0;
+  const int existing = findProperty(object, key, keyLength, &lastProperty);
   if (existing != 0) {
-    propertyPayload(static_cast<uint32_t>(existing))->value = value;
+    propertyPayload(static_cast<uint32_t>(existing))->value = share(value);
     return true;
   }
   Value keyValue = makeString(key, keyLength);
   if (isUndefined(keyValue) && error_.message[0] != '\0') {
     return false;
   }
-  const uint32_t propertyOffset = allocateBlock(
-      detail::BlockKind::Property, sizeof(detail::PropertyPayload));
-  if (propertyOffset == 0) {
-    return false;
-  }
-  const uint32_t objectOffset =
-      static_cast<uint32_t>(detail::payloadOf(object));
-  detail::ObjectPayload *objectData =
-      static_cast<detail::ObjectPayload *>(payload(objectOffset));
-  detail::PropertyPayload *property = propertyPayload(propertyOffset);
-  property->next = objectData->firstProperty;
-  property->key = keyValue;
-  property->value = value;
-  objectData->firstProperty = propertyOffset;
-  return true;
+  return appendProperty(object, lastProperty, keyValue, value);
 }
 
 inline bool Runtime::mapSet(Value map, Value key, Value value) {
@@ -2304,24 +2494,14 @@ inline bool Runtime::mapSet(Value map, Value key, Value value) {
   const StringView text = stringView(keyValue);
   if (error_.message[0] != '\0')
     return false;
-  const int existing = findProperty(map, text.data, text.size);
+  uint32_t lastProperty = 0;
+  const int existing =
+      findProperty(map, text.data, text.size, &lastProperty);
   if (existing != 0) {
-    propertyPayload(static_cast<uint32_t>(existing))->value = value;
+    propertyPayload(static_cast<uint32_t>(existing))->value = share(value);
     return true;
   }
-  const uint32_t propertyOffset = allocateBlock(
-      detail::BlockKind::Property, sizeof(detail::PropertyPayload));
-  if (propertyOffset == 0)
-    return false;
-  const uint32_t mapOffset =
-      static_cast<uint32_t>(detail::payloadOf(map));
-  auto *mapData = static_cast<detail::ObjectPayload *>(payload(mapOffset));
-  detail::PropertyPayload *property = propertyPayload(propertyOffset);
-  property->next = mapData->firstProperty;
-  property->key = keyValue;
-  property->value = value;
-  mapData->firstProperty = propertyOffset;
-  return true;
+  return appendProperty(map, lastProperty, keyValue, value);
 }
 
 inline bool Runtime::deleteProperty(Value object, const char *key,
@@ -2347,8 +2527,10 @@ inline bool Runtime::deleteProperty(Value object, const char *key,
     if (propertyKey.size == keyLength && propertyKey.data != nullptr &&
         std::memcmp(propertyKey.data, key, keyLength) == 0) {
       *link = property->next;
-      header(current)->kind = detail::BlockKind::Free;
-      hasFreeBlocks_ = true;
+      // The block and its link stay intact for a cursor standing on it; an
+      // undefined key marks it as deleted and the collector reclaims it.
+      property->key = undefined();
+      property->value = undefined();
       renewObjectIdentity(objectData);
       return true;
     }
@@ -2362,28 +2544,14 @@ inline bool Runtime::copyObjectProperties(Value target, Value source) {
       detail::tagOf(target) != detail::Tag::Map)
     return false;
   const detail::Tag tag = detail::tagOf(source);
-  if (tag == detail::Tag::Null || tag == detail::Tag::Undefined)
-    return true;
   if (tag == detail::Tag::Object || tag == detail::Tag::Map) {
-    const uint32_t offset = static_cast<uint32_t>(detail::payloadOf(source));
-    const detail::BlockKind kind = tag == detail::Tag::Map
-                                       ? detail::BlockKind::Map
-                                       : detail::BlockKind::Object;
-    if (!validOffset(offset, kind))
-      return false;
-    uint32_t property =
-        static_cast<const detail::ObjectPayload *>(payload(offset))
-            ->firstProperty;
-    // Copy directly from the compact linked list. Property order is not
-    // observable by ordinary lookup, and avoiding an index table keeps this
-    // linear and allocation-free apart from the result properties.
-    while (property != 0 &&
-           validOffset(property, detail::BlockKind::Property)) {
-      const detail::PropertyPayload *item = propertyPayload(property);
-      const StringView key = stringView(item->key);
-      if (!objectSet(target, key.data, key.size, item->value))
+    uint32_t cursor = 0;
+    Value key;
+    Value item;
+    while (nextProperty(source, cursor, &key, &item)) {
+      const StringView text = stringView(key);
+      if (!objectSet(target, text.data, text.size, item))
         return false;
-      property = item->next;
     }
     return true;
   }
@@ -2445,27 +2613,35 @@ inline size_t Runtime::objectPropertyCount(Value object) const {
   return count;
 }
 
-inline bool Runtime::objectPropertyAt(Value object, size_t index, Value *key,
-                                      Value *value) const {
-  const size_t count = objectPropertyCount(object);
-  if (index >= count || key == nullptr || value == nullptr) {
-    return false;
+inline bool Runtime::nextProperty(Value object, uint32_t &cursor, Value *key,
+                                  Value *value) const {
+  uint32_t property = 0;
+  if (cursor != 0) {
+    if (!validOffset(cursor, detail::BlockKind::Property))
+      return false;
+    property = propertyPayload(cursor)->next;
+  } else {
+    const detail::Tag tag = detail::tagOf(object);
+    const uint32_t offset = static_cast<uint32_t>(detail::payloadOf(object));
+    if ((tag != detail::Tag::Object ||
+         !validOffset(offset, detail::BlockKind::Object)) &&
+        (tag != detail::Tag::Map ||
+         !validOffset(offset, detail::BlockKind::Map)))
+      return false;
+    property = static_cast<const detail::ObjectPayload *>(payload(offset))
+                   ->firstProperty;
   }
-  const uint32_t offset = static_cast<uint32_t>(detail::payloadOf(object));
-  uint32_t property = static_cast<const detail::ObjectPayload *>(payload(offset))
-                          ->firstProperty;
-  // Properties are linked newest-first; expose JavaScript insertion order.
-  size_t skip = count - index - 1U;
-  while (skip-- > 0 && property != 0) {
-    property = propertyPayload(property)->next;
+  for (; property != 0 && validOffset(property, detail::BlockKind::Property);
+       property = propertyPayload(property)->next) {
+    const detail::PropertyPayload *item = propertyPayload(property);
+    if (isUndefined(item->key))
+      continue; // Deleted while the cursor stood in front of it.
+    cursor = property;
+    *key = item->key;
+    *value = item->value;
+    return true;
   }
-  if (property == 0 || !validOffset(property, detail::BlockKind::Property)) {
-    return false;
-  }
-  const detail::PropertyPayload *item = propertyPayload(property);
-  *key = item->key;
-  *value = item->value;
-  return true;
+  return false;
 }
 
 inline int Runtime::findBinding(NameRef name) const {
@@ -2543,7 +2719,7 @@ inline bool Runtime::defineBinding(NameRef name, Value value, bool constant) {
   binding.name = name.data;
   binding.nameLength = name.length;
   binding.nameOwner = name.owner;
-  binding.value = value;
+  binding.value = share(value);
   binding.constant = constant ? 1U : 0U;
   binding.scopeDepth = static_cast<uint8_t>(scopeDepth_ > 255U ? 255U
                                                                : scopeDepth_);
@@ -2562,8 +2738,22 @@ inline bool Runtime::assignBinding(size_t index, Value value) {
     setError(detail::ErrorKind::TypeError, ErrorCode{14}, nullptr, 0);
     return false;
   }
-  bindings_[index].value = value;
+  bindings_[index].value = share(value);
   return true;
+}
+
+// `var`: declaring a name that the current function already holds assigns to it.
+// A null value declares without initializing.
+inline bool Runtime::defineVariable(NameRef name, const Value *value) {
+  for (size_t i = bindingCount_; i > frameBase_; i--) {
+    const detail::Binding &binding = bindings_[i - 1U];
+    if (binding.constant == 0 && binding.nameOwner == name.owner &&
+        binding.nameLength == name.length &&
+        std::memcmp(binding.name, name.data, name.length) == 0) {
+      return value == nullptr || assignBinding(i - 1U, *value);
+    }
+  }
+  return defineBinding(name, value != nullptr ? *value : undefined(), false);
 }
 
 inline uint16_t Runtime::enterScope() {
@@ -2791,7 +2981,7 @@ inline detail::ModulePayload *Runtime::createModule(Value path,
   if (offset == 0)
     return nullptr;
   auto *module = static_cast<detail::ModulePayload *>(payload(offset));
-  module->path = path;
+  module->path = share(path);
   module->moduleObject = moduleObject;
   module->exportsAlias = exports;
   module->failure = undefined();
@@ -2821,13 +3011,13 @@ inline bool Runtime::assignModuleExportsAlias(uint32_t source, Value value) {
     setError(ErrorCode{242}, nullptr, 0);
     return false;
   }
-  module->exportsAlias = value;
+  module->exportsAlias = share(value);
   return true;
 }
 
 inline void Runtime::cacheModuleFailure(detail::ModulePayload &module) {
   if (error_.message[0] != '\0')
-    module.failure = makeString(error_.message);
+    module.failure = share(makeString(error_.message));
   module.state = 2;
 }
 
@@ -2949,7 +3139,7 @@ inline bool Runtime::set(const char *path, Value value, bool constant) {
         setError(ErrorCode{17}, nullptr, 0);
         return false;
       }
-      bindings_[binding].value = value;
+      bindings_[binding].value = share(value);
       bindings_[binding].constant = constant ? 1U : 0U;
       return true;
     }
@@ -3380,6 +3570,21 @@ inline bool Runtime::setProperty(Value receiver, const char *key,
       detail::tagOf(receiver) == detail::Tag::Map) {
     return objectSet(receiver, key, keyLength, value);
   }
+  if (detail::tagOf(receiver) == detail::Tag::Array && keyLength == 6 &&
+      std::memcmp(key, "length", 6) == 0) {
+    const double length = isNumber(value) ? toNumber(value) : -1;
+    if (!(length >= 0 && length < UINT32_MAX) || std::floor(length) != length) {
+      setError(detail::ErrorKind::RangeError, ErrorCode{89}, nullptr, 0);
+      return false;
+    }
+    const size_t wanted = static_cast<size_t>(length);
+    if (wanted > arrayLength(receiver))
+      return arraySet(receiver, wanted - 1U, undefined());
+    if (detail::ValuesPayload *values =
+            valuesPayload(collection(receiver)->values))
+      values->length = static_cast<uint32_t>(wanted);
+    return true;
+  }
   setError(detail::ErrorKind::TypeError, ErrorCode{20}, nullptr, 0);
   return false;
 }
@@ -3599,75 +3804,9 @@ inline Value Runtime::concatenate(Value left, Value right) {
   return result;
 }
 
-inline size_t Runtime::valueReferenceCount(Value target, size_t limit) const {
-  size_t count = 0;
-  auto found = [&count, limit, target](Value value) {
-    if (value.bits == target.bits && count < limit)
-      count++;
-  };
-  for (size_t i = 0; i < bindingCount_ && count < limit; i++)
-    found(bindings_[i].value);
-  for (size_t i = 0; i < temporaryRootCount_ && count < limit; i++)
-    found(temporaryRoots_[i]);
-  for (size_t i = 0; i < options_.maxHostRoots && count < limit; i++) {
-    if (hostRootUsed_[i] != 0)
-      found(hostRoots_[i]);
-  }
-  found(lastResult_);
-
-  for (uint32_t offset = 8; offset < heapUsed_ && count < limit;
-       offset += header(offset)->size) {
-    const detail::BlockHeader *block = header(offset);
-    switch (block->kind) {
-    case detail::BlockKind::Property: {
-      const detail::PropertyPayload *property = propertyPayload(offset);
-      found(property->key);
-      found(property->value);
-      break;
-    }
-    case detail::BlockKind::Values: {
-      const detail::ValuesPayload *values = valuesPayload(offset);
-      const Value *items = valuesData(values);
-      for (size_t i = 0; i < values->length && count < limit; i++)
-        found(items[i]);
-      break;
-    }
-    case detail::BlockKind::Promise: {
-      const auto *promise = static_cast<const detail::PromisePayload *>(
-          payload(offset));
-      found(promise->result);
-      found(promise->onFulfilled);
-      found(promise->onRejected);
-      found(promise->child);
-      break;
-    }
-    case detail::BlockKind::Error: {
-      const auto *error = static_cast<const detail::ErrorPayload *>(
-          payload(offset));
-      found(error->name);
-      found(error->message);
-      break;
-    }
-    case detail::BlockKind::Module: {
-      const auto *module = static_cast<const detail::ModulePayload *>(
-          payload(offset));
-      found(module->path);
-      found(module->moduleObject);
-      found(module->exportsAlias);
-      found(module->failure);
-      break;
-    }
-    default:
-      break;
-    }
-  }
-  return count;
-}
-
 inline bool Runtime::appendStringAssignment(Value left, Value right,
                                             Value *result) {
-  if (result == nullptr || !isString(left) ||
-      valueReferenceCount(left, 2) != 1) {
+  if (result == nullptr || !isString(left)) {
     return false;
   }
   Value suffix = toStringValue(right);
@@ -3688,7 +3827,11 @@ inline bool Runtime::appendStringAssignment(Value left, Value right,
   const size_t requiredSize = detail::align8(
       sizeof(detail::BlockHeader) + sizeof(uint32_t) + length + 1U);
 
-  if (requiredSize > leftBlock->size &&
+  bool owned = leftBlock->reserved == 0;
+  for (size_t i = 0; owned && i < temporaryRootCount_; i++)
+    owned = temporaryRoots_[i].bits != left.bits; // Pinned by the evaluator.
+
+  if (owned && requiredSize > leftBlock->size &&
       leftOffset + leftBlock->size == heapUsed_) {
     size_t grownSize = leftBlock->size;
     while (grownSize < requiredSize && grownSize <= UINT32_MAX / 2U)
@@ -3705,7 +3848,7 @@ inline bool Runtime::appendStringAssignment(Value left, Value right,
     }
   }
 
-  if (requiredSize <= leftBlock->size) {
+  if (owned && requiredSize <= leftBlock->size) {
     char *characters = reinterpret_cast<char *>(
         static_cast<uint8_t *>(payload(leftOffset)) + sizeof(uint32_t));
     std::memmove(characters + leftText.size, rightText.data, rightText.size);
@@ -3761,7 +3904,7 @@ inline RootHandle Runtime::retain(Value value) {
   for (uint16_t i = 0; i < options_.maxHostRoots; i++) {
     if (hostRootUsed_[i] == 0) {
       hostRootUsed_[i] = 1;
-      hostRoots_[i] = value;
+      hostRoots_[i] = share(value);
       return i;
     }
   }
@@ -3844,10 +3987,11 @@ inline bool Runtime::adoptPromise(Value promise, Value result, bool rejected) {
     } else {
       data->state = 3;
       data->result = result;
+      hasAdoptedPromises_ = true;
     }
   } else {
     data->state = rejected ? 2U : 1U;
-    data->result = result;
+    data->result = share(result);
   }
   if (data->state != 3 && !isUndefined(data->child) &&
       !queuePromiseReaction(promise)) {
@@ -3893,33 +4037,35 @@ inline Value Runtime::promiseThen(Value promise, Value onFulfilled,
 }
 
 inline Value Runtime::awaitValue(Value value) {
-  if (detail::tagOf(value) != detail::Tag::Promise) {
-    return value;
-  }
-  for (uint8_t depth = 0; depth < 16; depth++) {
+  uint8_t adoptions = 0;
+  while (detail::tagOf(value) == detail::Tag::Promise) {
     detail::PromisePayload *data = promisePayload(value);
     if (data == nullptr) {
       return fail(ErrorCode{31});
     }
     if (data->state == 3) {
+      if (++adoptions > 16)
+        return fail(ErrorCode{35});
       value = data->result;
-      continue;
-    }
-    if (data->state == 0 && options_.awaitPending != nullptr) {
-      if (!options_.awaitPending(*this, value, options_.awaitUserData)) {
-        return fail(ErrorCode{32});
-      }
-      continue;
-    }
-    if (data->state == 0) {
-      return fail(ErrorCode{33});
-    }
-    if (data->state == 2) {
+    } else if (data->state == 2) {
       return raiseException(data->result);
+    } else if (data->state == 1) {
+      return data->result;
+    } else if (hasPendingJobs()) {
+      // An earlier .then() may settle this promise, so let its handler run.
+      if (!step(nullptr, 0))
+        return undefined();
+      runJobs(1);
+      if (error_.message[0] != '\0')
+        return undefined();
+    } else if (options_.awaitPending == nullptr) {
+      return fail(ErrorCode{33});
+    } else if (!options_.awaitPending(*this, value, options_.awaitUserData) ||
+               (data->state == 0 && !hasPendingJobs())) {
+      return fail(ErrorCode{32});
     }
-    return data->result;
   }
-  return fail(ErrorCode{35});
+  return value;
 }
 
 inline Value Runtime::parseJsonPromise(Value text) {
@@ -3952,6 +4098,36 @@ inline Value Runtime::parseJsonPromise(Value text) {
   return promise;
 }
 
+inline void Runtime::refreshAdoptedPromises() {
+  if (!hasAdoptedPromises_)
+    return;
+  hasAdoptedPromises_ = false;
+  for (uint32_t offset = 8; offset < heapUsed_;
+       offset += header(offset)->size) {
+    if (header(offset)->kind != detail::BlockKind::Promise)
+      continue;
+    const Value promise = detail::boxed(detail::Tag::Promise, offset);
+    detail::PromisePayload *data = promisePayload(promise);
+    if (data->state != 3)
+      continue;
+    const PromiseState adoptedState = promiseState(data->result);
+    if (adoptedState == PromiseState::Pending) {
+      hasAdoptedPromises_ = true;
+      continue;
+    }
+    data->state = adoptedState == PromiseState::Fulfilled ? 1U : 2U;
+    data->result = promiseResult(data->result);
+    if (!isUndefined(data->child))
+      queuePromiseReaction(promise);
+  }
+}
+
+inline bool Runtime::hasPendingJobs() {
+  if (promiseJobHead_ == 0)
+    refreshAdoptedPromises();
+  return promiseJobHead_ != 0;
+}
+
 inline RunResult Runtime::drainJobs(size_t maximum) {
   clearError();
   if (!ready_ || running_) {
@@ -3959,38 +4135,16 @@ inline RunResult Runtime::drainJobs(size_t maximum) {
     return {false, undefined()};
   }
   stepsRemaining_ = options_.maxSteps;
-  running_ = true;
-  size_t completed = 0;
-  auto refreshAdopted = [this]() {
-    for (uint32_t offset = 8; offset < heapUsed_;) {
-      detail::BlockHeader *block = header(offset);
-      const uint32_t next = offset + block->size;
-      if (block->kind == detail::BlockKind::Promise) {
-        Value promise = detail::boxed(detail::Tag::Promise, offset);
-        detail::PromisePayload *data = promisePayload(promise);
-        if (data != nullptr && data->state == 3) {
-          const PromiseState adoptedState = promiseState(data->result);
-          if (adoptedState != PromiseState::Pending) {
-            data->state = adoptedState == PromiseState::Fulfilled ? 1U : 2U;
-            data->result = promiseResult(data->result);
-            if (!isUndefined(data->child)) {
-              queuePromiseReaction(promise);
-            }
-          }
-        }
-      }
-      offset = next;
-    }
-  };
+  beginExecution();
+  const size_t completed = runJobs(maximum);
+  running_ = false;
+  collectGarbageIfNeeded();
+  return {error_.message[0] == '\0', number(static_cast<double>(completed))};
+}
 
-  refreshAdopted();
-  while (completed < maximum) {
-    if (promiseJobHead_ == 0) {
-      refreshAdopted();
-      if (promiseJobHead_ == 0) {
-        break;
-      }
-    }
+inline size_t Runtime::runJobs(size_t maximum) {
+  size_t completed = 0;
+  while (completed < maximum && hasPendingJobs()) {
     const uint32_t offset = promiseJobHead_;
     Value promise = detail::boxed(detail::Tag::Promise, offset);
     detail::PromisePayload *data = promisePayload(promise);
@@ -4047,13 +4201,11 @@ inline RunResult Runtime::drainJobs(size_t maximum) {
     }
     completed++;
   }
-  running_ = false;
-  collectGarbageIfNeeded();
-  return {error_.message[0] == '\0', number(static_cast<double>(completed))};
+  return completed;
 }
 
 inline void Runtime::markOffset(uint32_t offset, uint32_t &workCount,
-                                bool &overflow) {
+                                uint32_t &rescan) {
   if (offset < 8 || offset >= heapUsed_) {
     return;
   }
@@ -4061,16 +4213,26 @@ inline void Runtime::markOffset(uint32_t offset, uint32_t &workCount,
   if (block->kind == detail::BlockKind::Free || block->marked != 0) {
     return;
   }
-  block->marked = 1;
-  if (workCount >= options_.maxGcWork) {
-    overflow = true;
+  switch (block->kind) {
+  case detail::BlockKind::String:
+  case detail::BlockKind::Source:
+  case detail::BlockKind::Date:
+  case detail::BlockKind::Uint8Array:
+    block->marked = 2; // No outgoing links.
     return;
+  default:
+    break;
   }
-  gcWork_[workCount++] = offset;
+  block->marked = 1;
+  if (workCount < options_.maxGcWork) {
+    gcWork_[workCount++] = offset;
+  } else if (offset < rescan) {
+    rescan = offset;
+  }
 }
 
 inline void Runtime::markValue(Value value, uint32_t &workCount,
-                               bool &overflow) {
+                               uint32_t &rescan) {
   switch (detail::tagOf(value)) {
   case detail::Tag::String:
   case detail::Tag::Object:
@@ -4084,11 +4246,11 @@ inline void Runtime::markValue(Value value, uint32_t &workCount,
   case detail::Tag::Uint8Array:
   case detail::Tag::Map:
     markOffset(static_cast<uint32_t>(detail::payloadOf(value)), workCount,
-               overflow);
+               rescan);
     break;
   case detail::Tag::Resolver:
     markOffset(static_cast<uint32_t>(detail::payloadOf(value) >> 1U),
-               workCount, overflow);
+               workCount, rescan);
     break;
   default:
     break;
@@ -4100,19 +4262,21 @@ inline void Runtime::collectGarbage() {
     return;
   }
   uint32_t workCount = 0;
-  bool overflow = false;
+  // marked: 0 unreached, 1 awaiting a scan, 2 scanned. Blocks that do not fit
+  // on the bounded work stack stay at 1; rescan is the lowest such offset.
+  uint32_t rescan = heapUsed_;
   for (size_t i = 0; i < bindingCount_; i++) {
     if (bindings_[i].nameOwner != 0) {
-      markOffset(bindings_[i].nameOwner, workCount, overflow);
+      markOffset(bindings_[i].nameOwner, workCount, rescan);
     }
-    markValue(bindings_[i].value, workCount, overflow);
+    markValue(bindings_[i].value, workCount, rescan);
   }
   for (size_t i = 0; i < temporaryRootCount_; i++) {
-    markValue(temporaryRoots_[i], workCount, overflow);
+    markValue(temporaryRoots_[i], workCount, rescan);
   }
   for (size_t i = 0; i < options_.maxHostRoots; i++) {
     if (hostRootUsed_[i] != 0) {
-      markValue(hostRoots_[i], workCount, overflow);
+      markValue(hostRoots_[i], workCount, rescan);
     }
   }
   // Adopted Promises wait on another Promise and therefore retain themselves.
@@ -4123,98 +4287,97 @@ inline void Runtime::collectGarbage() {
       const auto *promise = static_cast<const detail::PromisePayload *>(
           payload(offset));
       if (promise->state == 3) {
-        markOffset(offset, workCount, overflow);
+        markOffset(offset, workCount, rescan);
       }
     }
   }
-  markOffset(promiseJobHead_, workCount, overflow);
-  markOffset(moduleHead_, workCount, overflow);
-  markValue(lastResult_, workCount, overflow);
-  markOffset(processEnv_, workCount, overflow);
-  markOffset(processArgv_, workCount, overflow);
+  markOffset(promiseJobHead_, workCount, rescan);
+  markOffset(moduleHead_, workCount, rescan);
+  markValue(lastResult_, workCount, rescan);
+  markOffset(processEnv_, workCount, rescan);
+  markOffset(processArgv_, workCount, rescan);
   if (exceptionPending_)
-    markValue(exception_, workCount, overflow);
+    markValue(exception_, workCount, rescan);
 
-  while (workCount > 0 && !overflow) {
+  while (true) {
+    if (workCount == 0) {
+      while (rescan < heapUsed_ && header(rescan)->marked != 1)
+        rescan += header(rescan)->size;
+      if (rescan >= heapUsed_)
+        break;
+      gcWork_[workCount++] = rescan;
+      rescan += header(rescan)->size;
+    }
     const uint32_t offset = gcWork_[--workCount];
     detail::BlockHeader *block = header(offset);
+    block->marked = 2;
     switch (block->kind) {
     case detail::BlockKind::Object:
     case detail::BlockKind::Map: {
       const auto *object = static_cast<const detail::ObjectPayload *>(
           payload(offset));
-      markOffset(object->firstProperty, workCount, overflow);
+      markOffset(object->firstProperty, workCount, rescan);
       break;
     }
     case detail::BlockKind::Property: {
       const detail::PropertyPayload *property = propertyPayload(offset);
-      markOffset(property->next, workCount, overflow);
-      markValue(property->key, workCount, overflow);
-      markValue(property->value, workCount, overflow);
+      markOffset(property->next, workCount, rescan);
+      markValue(property->key, workCount, rescan);
+      markValue(property->value, workCount, rescan);
       break;
     }
     case detail::BlockKind::Array:
     case detail::BlockKind::Set: {
       const auto *owner = static_cast<const detail::CollectionPayload *>(
           payload(offset));
-      markOffset(owner->values, workCount, overflow);
+      markOffset(owner->values, workCount, rescan);
       break;
     }
     case detail::BlockKind::Values: {
       const detail::ValuesPayload *values = valuesPayload(offset);
       const Value *items = valuesData(values);
       for (size_t i = 0; i < values->length; i++) {
-        markValue(items[i], workCount, overflow);
+        markValue(items[i], workCount, rescan);
       }
       break;
     }
     case detail::BlockKind::Function: {
       const auto *function = static_cast<const detail::FunctionPayload *>(
           payload(offset));
-      markOffset(function->source, workCount, overflow);
+      markOffset(function->source, workCount, rescan);
       break;
     }
     case detail::BlockKind::Promise: {
       const auto *promise = static_cast<const detail::PromisePayload *>(
           payload(offset));
-      markValue(promise->result, workCount, overflow);
-      markValue(promise->onFulfilled, workCount, overflow);
-      markValue(promise->onRejected, workCount, overflow);
-      markValue(promise->child, workCount, overflow);
-      markOffset(promise->nextJob, workCount, overflow);
+      markValue(promise->result, workCount, rescan);
+      markValue(promise->onFulfilled, workCount, rescan);
+      markValue(promise->onRejected, workCount, rescan);
+      markValue(promise->child, workCount, rescan);
+      markOffset(promise->nextJob, workCount, rescan);
       break;
     }
     case detail::BlockKind::Error: {
       const auto *error = static_cast<const detail::ErrorPayload *>(
           payload(offset));
-      markValue(error->name, workCount, overflow);
-      markValue(error->message, workCount, overflow);
+      markValue(error->name, workCount, rescan);
+      markValue(error->message, workCount, rescan);
       break;
     }
     case detail::BlockKind::Module: {
       const auto *module = static_cast<const detail::ModulePayload *>(
           payload(offset));
-      markValue(module->path, workCount, overflow);
-      markValue(module->moduleObject, workCount, overflow);
-      markValue(module->exportsAlias, workCount, overflow);
-      markValue(module->failure, workCount, overflow);
-      markOffset(module->source, workCount, overflow);
-      markOffset(module->next, workCount, overflow);
+      markValue(module->path, workCount, rescan);
+      markValue(module->moduleObject, workCount, rescan);
+      markValue(module->exportsAlias, workCount, rescan);
+      markValue(module->failure, workCount, rescan);
+      markOffset(module->source, workCount, rescan);
+      markOffset(module->next, workCount, rescan);
       break;
     }
     default:
       break;
     }
-  }
-
-  if (overflow) {
-    // A bounded mark stack must fail safe. Retain this cycle and try again after
-    // the graph becomes smaller rather than freeing a reachable PSRAM block.
-    for (uint32_t offset = 8; offset < heapUsed_;
-         offset += header(offset)->size) {
-      header(offset)->marked = 0;
-    }
-    return;
   }
 
   for (uint32_t offset = 8; offset < heapUsed_;
@@ -4331,6 +4494,9 @@ enum class TokenType : uint8_t {
   ShiftLeftAssign,
   ShiftRightAssign,
   ShiftRightUnsignedAssign,
+  PowerAssign,
+  LogicalAndAssign,
+  LogicalOrAssign,
   NullishAssign,
   Equal,
   NotEqual,
@@ -4358,6 +4524,42 @@ struct Token {
   double number = 0;
   bool newlineBefore = false;
 };
+
+// Returns the position after the '`' or '}' that closes a template or its
+// `${}` expression, or 0 when it is missing or nested too deeply.
+inline uint32_t templateEnd(const char *source, uint32_t position, uint32_t end,
+                            char closing, uint8_t depth = 0) {
+  if (depth > 8)
+    return 0;
+  uint32_t braces = 0;
+  while (position < end) {
+    const char c = source[position++];
+    if (c == closing && braces == 0)
+      return position;
+    if (c == '\\') {
+      position++;
+    } else if (closing == '`') {
+      if (c == '$' && position < end && source[position] == '{') {
+        position = templateEnd(source, position + 1U, end, '}', depth + 1U);
+        if (position == 0)
+          return 0;
+      }
+    } else if (c == '`') {
+      position = templateEnd(source, position, end, '`', depth + 1U);
+      if (position == 0)
+        return 0;
+    } else if (c == '\'' || c == '"') {
+      while (position < end && source[position] != c)
+        position += source[position] == '\\' ? 2U : 1U;
+      position++;
+    } else if (c == '{') {
+      braces++;
+    } else if (c == '}') {
+      braces--;
+    }
+  }
+  return 0;
+}
 
 class Lexer {
 public:
@@ -4404,6 +4606,8 @@ public:
     }
     return token;
   }
+
+  void seek(uint32_t position) { position_ = position; }
 
   Token scanNext() {
     Token token;
@@ -4500,21 +4704,9 @@ public:
       return token;
     }
     if (c == '`') {
-      bool escaped = false;
-      while (position_ < end_) {
-        const char current = source_[position_++];
-        if (!escaped && current == '`') {
-          token.type = TokenType::Template;
-          token.length = position_ - token.start;
-          return token;
-        }
-        if (!escaped && current == '\\') {
-          escaped = true;
-        } else {
-          escaped = false;
-        }
-      }
-      token.type = TokenType::Error;
+      const uint32_t close = templateEnd(source_, position_, end_, '`');
+      position_ = close != 0 ? close : end_;
+      token.type = close != 0 ? TokenType::Template : TokenType::Error;
       token.length = position_ - token.start;
       return token;
     }
@@ -4565,8 +4757,12 @@ public:
         token.type = match('=') ? TokenType::NullishAssign
                                 : TokenType::Nullish;
       } else {
-        token.type = match('.') ? TokenType::OptionalChain
-                                : TokenType::Question;
+        // `a?.5:b` is a conditional with a fraction, not a chain.
+        const bool fraction = position_ + 1U < end_ &&
+                              source_[position_ + 1U] >= '0' &&
+                              source_[position_ + 1U] <= '9';
+        token.type = !fraction && match('.') ? TokenType::OptionalChain
+                                             : TokenType::Question;
       }
       break;
     case '+':
@@ -4580,9 +4776,10 @@ public:
                                             : TokenType::Minus);
       break;
     case '*':
-      token.type = match('*') ? TokenType::Power
-                              : (match('=') ? TokenType::StarAssign
-                                            : TokenType::Star);
+      if (match('*'))
+        token.type = match('=') ? TokenType::PowerAssign : TokenType::Power;
+      else
+        token.type = match('=') ? TokenType::StarAssign : TokenType::Star;
       break;
     case '/':
       token.type = match('=') ? TokenType::SlashAssign : TokenType::Slash;
@@ -4630,14 +4827,18 @@ public:
       }
       break;
     case '&':
-      token.type = match('&') ? TokenType::LogicalAnd
-                              : (match('=') ? TokenType::AndAssign
-                                            : TokenType::And);
+      if (match('&'))
+        token.type = match('=') ? TokenType::LogicalAndAssign
+                                : TokenType::LogicalAnd;
+      else
+        token.type = match('=') ? TokenType::AndAssign : TokenType::And;
       break;
     case '|':
-      token.type = match('|') ? TokenType::LogicalOr
-                              : (match('=') ? TokenType::OrAssign
-                                            : TokenType::Or);
+      if (match('|'))
+        token.type = match('=') ? TokenType::LogicalOrAssign
+                                : TokenType::LogicalOr;
+      else
+        token.type = match('=') ? TokenType::OrAssign : TokenType::Or;
       break;
     case '^':
       token.type = match('=') ? TokenType::XorAssign : TokenType::Xor;
@@ -4916,10 +5117,16 @@ private:
   void syntax(ErrorCode code);
   detail::TokenType peekType() const;
   bool identifierToken(detail::TokenType type) const;
+  bool propertyName(detail::TokenType type) const;
   bool startsStatement(detail::TokenType type) const;
   void terminator();
   Flow block(bool execute, bool createScope = true);
-  Flow declaration(bool execute, bool constant, bool consumeEnd = true);
+  detail::SkipSpan *skipSpan(uint32_t begin) const;
+  bool jumpToBlockEnd(uint32_t begin);
+  void rememberBlockEnd(uint32_t begin);
+  void skipStatements(uint32_t begin);
+  Span skipBody();
+  Flow declaration(bool execute, bool consumeEnd = true);
   Flow functionDeclaration(bool execute, bool asyncBody);
   Flow importStatement(bool execute);
   Flow exportStatement(bool execute);
@@ -4932,10 +5139,14 @@ private:
   Flow tryStatement(bool execute);
   Flow throwStatement(bool execute);
   Span captureStatement();
-  Flow executeStatementSpan(Span span, bool loopBody = false);
+  Flow executeStatementSpan(Span span, bool loopBody, bool switchBody = false);
   Value executeExpressionSpan(Span span);
-  bool iterableAt(Value iterable, size_t index, Value *value) const;
+  bool requireIterable(Value value);
+  bool iterableAt(Value iterable, size_t index, uint32_t &cursor,
+                  Value *value) const;
   size_t iterableLength(Value iterable) const;
+  bool keyAt(Value iterable, size_t index, uint32_t &cursor, Value *key);
+  size_t keyCount(Value iterable) const;
   bool appendSpread(Value iterable, Value *values, size_t &count,
                     size_t capacity);
   bool moduleTopLevel() const;
@@ -4948,7 +5159,8 @@ private:
       bool execute,
       BinaryPrecedence minimumPrecedence = BinaryPrecedence::LogicalOr);
   Expression unary(bool execute);
-  Expression postfix(bool execute);
+  // Inlined into its only caller: a frame less per nested expression.
+  [[gnu::always_inline]] Expression postfix(bool execute, bool constructing);
   Expression primary(bool execute);
   Expression arrowFunction(bool execute,
                            const detail::ParameterSpan *parameters,
@@ -4957,13 +5169,17 @@ private:
   Expression traditionalFunction(bool execute);
   Expression traditionalFunction(bool execute, bool asyncBody,
                                    detail::ParameterSpan *parsedName);
+  Expression functionTail(bool execute, bool asyncBody,
+                          detail::ParameterSpan name);
   Expression arrayLiteral(bool execute);
   Expression objectLiteral(bool execute);
   Value stringLiteral(const detail::Token &token);
+  bool decodeText(uint32_t begin, uint32_t end, char *output, size_t &written);
   Value templateLiteral(const detail::Token &token, bool execute);
   Value applyBinary(detail::TokenType operation, Value left, Value right,
                     bool execute);
   bool store(const Reference &reference, Value value);
+  bool holds(const Reference &reference, Value value);
   bool patternAssignmentAhead() const;
   bool pattern(Value value, PatternMode mode, bool execute);
   bool patternLeaf(Value value, PatternMode mode, bool execute);
@@ -5023,6 +5239,12 @@ inline bool Parser::identifierToken(detail::TokenType type) const {
          type == detail::TokenType::From || type == detail::TokenType::As;
 }
 
+// Any keyword may name a property, as in `options.default`.
+inline bool Parser::propertyName(detail::TokenType type) const {
+  return type == detail::TokenType::Identifier ||
+         (type >= detail::TokenType::Let && type <= detail::TokenType::As);
+}
+
 inline bool Parser::startsStatement(detail::TokenType type) const {
   using T = detail::TokenType;
   return type == T::Let || type == T::Var || type == T::Const ||
@@ -5052,7 +5274,9 @@ inline void Parser::terminator() {
 }
 
 inline Parser::NestingGuard::NestingGuard(Parser &parser) : parser_(parser) {
-  if (parser_.runtime_.parseDepth_ >= parser_.runtime_.options_.maxParseDepth) {
+  if (parser_.runtime_.parseDepth_ >=
+          parser_.runtime_.options_.maxParseDepth ||
+      parser_.runtime_.nativeStackExhausted()) {
     parser_.syntax(ErrorCode{40});
     return;
   }
@@ -5080,17 +5304,18 @@ inline Value Parser::stringLiteral(const detail::Token &token) {
     return runtime_.undefined();
   }
   size_t written = 0;
-  const uint32_t end = token.start + token.length - 1U;
-  auto hex = [](char c) -> int {
-    if (c >= '0' && c <= '9')
-      return c - '0';
-    if (c >= 'a' && c <= 'f')
-      return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F')
-      return c - 'A' + 10;
-    return -1;
-  };
-  for (uint32_t i = token.start + 1U; i < end; i++) {
+  if (!decodeText(token.start + 1U, token.start + token.length - 1U, output,
+                  written))
+    return runtime_.undefined();
+  runtime_.setTextLength(value, written);
+  return value;
+}
+
+// Decodes the escapes of string and template text; the result never outgrows
+// the source.
+inline bool Parser::decodeText(uint32_t begin, uint32_t end, char *output,
+                               size_t &written) {
+  for (uint32_t i = begin; i < end; i++) {
     unsigned char c = static_cast<unsigned char>(source_[i]);
     if (c != '\\') {
       output[written++] = static_cast<char>(c);
@@ -5098,7 +5323,7 @@ inline Value Parser::stringLiteral(const detail::Token &token) {
     }
     if (++i >= end) {
       syntax(ErrorCode{42});
-      return runtime_.undefined();
+      return false;
     }
     c = static_cast<unsigned char>(source_[i]);
     switch (c) {
@@ -5117,48 +5342,50 @@ inline Value Parser::stringLiteral(const detail::Token &token) {
     case 'f':
       output[written++] = '\f';
       break;
-    case '\\':
-    case '\'':
-    case '"':
-      output[written++] = static_cast<char>(c);
+    case 'v':
+      output[written++] = '\v';
+      break;
+    case '0':
+      output[written++] = '\0';
       break;
     case 'x': {
-      if (i + 2U >= end || hex(source_[i + 1U]) < 0 ||
-          hex(source_[i + 2U]) < 0) {
+      if (i + 2U >= end || detail::hexDigit(source_[i + 1U]) < 0 ||
+          detail::hexDigit(source_[i + 2U]) < 0) {
         syntax(ErrorCode{43});
-        return runtime_.undefined();
+        return false;
       }
-      output[written++] = static_cast<char>(hex(source_[i + 1U]) * 16 +
-                                            hex(source_[i + 2U]));
+      detail::appendUtf8(
+          static_cast<uint32_t>(detail::hexDigit(source_[i + 1U]) * 16 +
+                                detail::hexDigit(source_[i + 2U])),
+          output, written);
       i += 2U;
       break;
     }
     case 'u': {
-      if (i + 4U >= end) {
-        syntax(ErrorCode{44});
-        return runtime_.undefined();
-      }
-      uint32_t codepoint = 0;
-      for (uint8_t n = 1; n <= 4; n++) {
-        const int digit = hex(source_[i + n]);
-        if (digit < 0) {
-          syntax(ErrorCode{44});
-          return runtime_.undefined();
+      size_t position = i + 1U;
+      if (position < end && source_[position] == '{') {
+        uint32_t code = 0;
+        const size_t digits = ++position;
+        while (position < end && detail::hexDigit(source_[position]) >= 0 &&
+               code <= 0x10ffffU) {
+          code = code * 16U +
+                 static_cast<uint32_t>(detail::hexDigit(source_[position++]));
         }
-        codepoint = codepoint * 16U + static_cast<uint32_t>(digit);
+        if (position >= end || position == digits ||
+            source_[position] != '}') {
+          syntax(ErrorCode{44});
+          return false;
+        }
+        detail::appendUtf8(code, output, written);
+        i = static_cast<uint32_t>(position);
+        break;
       }
-      i += 4U;
-      if (codepoint <= 0x7fU) {
-        output[written++] = static_cast<char>(codepoint);
-      } else if (codepoint <= 0x7ffU) {
-        output[written++] = static_cast<char>(0xc0U | (codepoint >> 6U));
-        output[written++] = static_cast<char>(0x80U | (codepoint & 0x3fU));
-      } else {
-        output[written++] = static_cast<char>(0xe0U | (codepoint >> 12U));
-        output[written++] =
-            static_cast<char>(0x80U | ((codepoint >> 6U) & 0x3fU));
-        output[written++] = static_cast<char>(0x80U | (codepoint & 0x3fU));
+      if (!detail::decodeUnicodeEscape(source_, position, end, output,
+                                       written)) {
+        syntax(ErrorCode{44});
+        return false;
       }
+      i = static_cast<uint32_t>(position - 1U);
       break;
     }
     default:
@@ -5166,8 +5393,7 @@ inline Value Parser::stringLiteral(const detail::Token &token) {
       break;
     }
   }
-  runtime_.setTextLength(value, written);
-  return value;
+  return true;
 }
 
 inline Value Parser::templateLiteral(const detail::Token &token, bool execute) {
@@ -5181,6 +5407,7 @@ inline Value Parser::templateLiteral(const detail::Token &token, bool execute) {
     Value expression = {};
   } parts[16];
   size_t partCount = 0;
+  Runtime::PinScope pins(runtime_);
   const uint32_t contentEnd = token.start + token.length - 1U;
   uint32_t segmentBegin = token.start + 1U;
   uint32_t scan = segmentBegin;
@@ -5199,30 +5426,10 @@ inline Value Parser::templateLiteral(const detail::Token &token, bool execute) {
       break;
     }
     const uint32_t expressionBegin = scan + 2U;
-    uint32_t expressionEnd = expressionBegin;
-    uint16_t braces = 1;
-    char quote = '\0';
-    bool escaped = false;
-    for (; expressionEnd < contentEnd; expressionEnd++) {
-      const char c = source_[expressionEnd];
-      if (quote != '\0') {
-        if (!escaped && c == quote)
-          quote = '\0';
-        if (!escaped && c == '\\')
-          escaped = true;
-        else
-          escaped = false;
-        continue;
-      }
-      if (c == '\'' || c == '"') {
-        quote = c;
-      } else if (c == '{') {
-        braces++;
-      } else if (c == '}' && --braces == 0) {
-        break;
-      }
-    }
-    if (expressionEnd >= contentEnd || braces != 0) {
+    // Points at the closing brace, or wraps when it is missing.
+    const uint32_t expressionEnd =
+        detail::templateEnd(source_, expressionBegin, contentEnd, '}') - 1U;
+    if (expressionEnd >= contentEnd) {
       syntax(ErrorCode{47});
       break;
     }
@@ -5236,23 +5443,17 @@ inline Value Parser::templateLiteral(const detail::Token &token, bool execute) {
     parts[partCount++] = {segmentBegin, scan,
                           execute ? runtime_.toStringValue(expression)
                                   : runtime_.undefined()};
+    pins.add(parts[partCount - 1U].expression);
     scan = expressionEnd + 1U;
     segmentBegin = scan;
   }
   if (runtime_.error_.message[0] != '\0' || !execute)
     return runtime_.undefined();
 
-  auto decodedSize = [this](uint32_t begin, uint32_t end) {
-    size_t length = 0;
-    for (uint32_t i = begin; i < end; i++, length++) {
-      if (source_[i] == '\\' && i + 1U < end)
-        i++;
-    }
-    return length;
-  };
-  size_t total = decodedSize(segmentBegin, contentEnd);
+  // Decoding never grows the text, so its source length is enough.
+  size_t total = contentEnd - segmentBegin;
   for (size_t i = 0; i < partCount; i++) {
-    total += decodedSize(parts[i].begin, parts[i].end);
+    total += parts[i].end - parts[i].begin;
     total += runtime_.stringView(parts[i].expression).size;
   }
   char *output = nullptr;
@@ -5260,28 +5461,16 @@ inline Value Parser::templateLiteral(const detail::Token &token, bool execute) {
   if (output == nullptr)
     return runtime_.undefined();
   size_t written = 0;
-  auto decode = [this, output, &written](uint32_t begin, uint32_t end) {
-    for (uint32_t i = begin; i < end; i++) {
-      char c = source_[i];
-      if (c == '\\' && i + 1U < end) {
-        c = source_[++i];
-        if (c == 'n')
-          c = '\n';
-        else if (c == 'r')
-          c = '\r';
-        else if (c == 't')
-          c = '\t';
-      }
-      output[written++] = c;
-    }
-  };
   for (size_t i = 0; i < partCount; i++) {
-    decode(parts[i].begin, parts[i].end);
+    if (!decodeText(parts[i].begin, parts[i].end, output, written))
+      return runtime_.undefined();
     const StringView expression = runtime_.stringView(parts[i].expression);
     std::memcpy(output + written, expression.data, expression.size);
     written += expression.size;
   }
-  decode(segmentBegin, contentEnd);
+  if (!decodeText(segmentBegin, contentEnd, output, written))
+    return runtime_.undefined();
+  runtime_.setTextLength(result, written);
   return result;
 }
 
@@ -5298,15 +5487,9 @@ inline Parser::Expression Parser::arrowFunction(
   const bool outerAsyncBody = asyncBody_;
   asyncBody_ = asyncBody;
   if (!expressionBody) {
-    advance();
-    bodyStart = token_.start;
-    while (token_.type != detail::TokenType::RightBrace &&
-           token_.type != detail::TokenType::End &&
-           runtime_.error_.message[0] == '\0') {
-      statement(false);
-    }
-    bodyEnd = token_.start;
-    expect(detail::TokenType::RightBrace, ErrorCode{49});
+    const Span body = skipBody();
+    bodyStart = body.begin;
+    bodyEnd = body.end;
   } else {
     bodyStart = token_.start;
     assignment(false);
@@ -5393,6 +5576,12 @@ Parser::traditionalFunction(bool execute, bool asyncBody,
   }
   if (parsedName != nullptr)
     *parsedName = name;
+  return functionTail(execute, asyncBody, name);
+}
+
+// Parses the parameter list and body shared by functions and object methods.
+inline Parser::Expression
+Parser::functionTail(bool execute, bool asyncBody, detail::ParameterSpan name) {
   if (!expect(detail::TokenType::LeftParen, ErrorCode{50})) {
     return {runtime_.undefined()};
   }
@@ -5431,20 +5620,12 @@ Parser::traditionalFunction(bool execute, bool asyncBody,
     syntax(ErrorCode{54});
     return {runtime_.undefined()};
   }
-  advance();
-  const uint32_t bodyStart = token_.start;
   const bool outerAsyncBody = asyncBody_;
   asyncBody_ = asyncBody;
-  while (token_.type != detail::TokenType::RightBrace &&
-         token_.type != detail::TokenType::End &&
-         runtime_.error_.message[0] == '\0') {
-    statement(false);
-  }
-  const uint32_t bodyEnd = token_.start;
-  expect(detail::TokenType::RightBrace, ErrorCode{49});
+  const Span body = skipBody();
   asyncBody_ = outerAsyncBody;
   return {execute && runtime_.error_.message[0] == '\0'
-              ? runtime_.makeFunction(sourceOffset_, bodyStart, bodyEnd,
+              ? runtime_.makeFunction(sourceOffset_, body.begin, body.end,
                                       parameters, parameterCount, false,
                                       asyncBody, name)
               : runtime_.undefined()};
@@ -5468,20 +5649,14 @@ inline Parser::Expression Parser::arrayLiteral(bool execute) {
     }
     if (accept(detail::TokenType::Ellipsis)) {
       Expression spread = assignment(execute);
-      if (execute) {
-        const detail::Tag tag = detail::tagOf(spread.value);
-        if (tag != detail::Tag::Array && tag != detail::Tag::Set &&
-            tag != detail::Tag::String && tag != detail::Tag::Uint8Array) {
-          runtime_.setError(detail::ErrorKind::TypeError, ErrorCode{226},
-                            source_, token_.start);
-        } else {
-          const size_t length = iterableLength(spread.value);
-          for (size_t i = 0;
-               i < length && runtime_.error_.message[0] == '\0'; i++) {
-            Value item;
-            iterableAt(spread.value, i, &item);
-            runtime_.arrayPush(array, item);
-          }
+      if (execute && requireIterable(spread.value)) {
+        const size_t length = iterableLength(spread.value);
+        uint32_t cursor = 0;
+        for (size_t i = 0;
+             i < length && runtime_.error_.message[0] == '\0'; i++) {
+          Value item;
+          iterableAt(spread.value, i, cursor, &item);
+          runtime_.arrayPush(array, item);
         }
       }
       if (!accept(detail::TokenType::Comma))
@@ -5523,11 +5698,29 @@ inline Parser::Expression Parser::objectLiteral(bool execute) {
     size_t keyLength = 0;
     Value allocatedKey = runtime_.undefined();
     bool shorthand = false;
-    if (identifierToken(token_.type)) {
+    bool asyncMethod = false;
+    if (token_.type == detail::TokenType::Async) {
+      const detail::TokenType next = peekType();
+      asyncMethod = next != detail::TokenType::Colon &&
+                    next != detail::TokenType::LeftParen;
+      if (asyncMethod)
+        advance();
+    }
+    if (propertyName(token_.type)) {
       key = source_ + token_.start;
       keyLength = token_.length;
       advance();
-      shorthand = token_.type != detail::TokenType::Colon;
+      shorthand = token_.type != detail::TokenType::Colon &&
+                  token_.type != detail::TokenType::LeftParen;
+    } else if (accept(detail::TokenType::LeftBracket)) {
+      const Value computed = assignment(execute).value;
+      expect(detail::TokenType::RightBracket, ErrorCode{55});
+      if (execute) {
+        allocatedKey = runtime_.toStringValue(computed);
+        const StringView view = runtime_.stringView(allocatedKey);
+        key = view.data;
+        keyLength = view.size;
+      }
     } else if (token_.type == detail::TokenType::String) {
       allocatedKey = execute ? stringLiteral(token_) : runtime_.undefined();
       if (execute) {
@@ -5556,15 +5749,20 @@ inline Parser::Expression Parser::objectLiteral(bool execute) {
     }
 
     Value propertyValue = runtime_.undefined();
-    if (shorthand) {
+    if (asyncMethod || token_.type == detail::TokenType::LeftParen) {
+      propertyValue = functionTail(execute, asyncMethod, {}).value;
+    } else if (shorthand && !identifierToken(keyToken.type)) {
+      syntax(ErrorCode{56});
+    } else if (shorthand) {
       Runtime::NameRef name{source_ + keyToken.start,
                             static_cast<uint16_t>(keyToken.length),
                             sourceOffset_};
-      const int binding = runtime_.findBinding(name);
-      if (execute && binding < 0) {
-        syntax(ErrorCode{57});
-      } else if (execute) {
-        propertyValue = runtime_.bindings_[binding].value;
+      if (execute) {
+        const int binding = runtime_.findBinding(name);
+        propertyValue = binding >= 0 ? runtime_.bindings_[binding].value
+                                     : runtime_.builtinGlobal(name);
+        if (binding < 0 && runtime_.isUndefined(propertyValue))
+          syntax(ErrorCode{57});
       }
     } else {
       expect(detail::TokenType::Colon, ErrorCode{58});
@@ -5648,7 +5846,7 @@ inline Parser::Expression Parser::primary(bool execute) {
     Runtime::NameRef name{source_ + nameToken.start,
                           static_cast<uint16_t>(nameToken.length),
                           sourceOffset_};
-    const int binding = runtime_.findBinding(name);
+    const int binding = execute ? runtime_.findBinding(name) : -1;
     const bool argumentsName =
         nameToken.length == 9 &&
         std::memcmp(source_ + nameToken.start, "arguments", 9) == 0;
@@ -5769,18 +5967,31 @@ inline Parser::Expression Parser::primary(bool execute) {
   return result;
 }
 
-inline Parser::Expression Parser::postfix(bool execute) {
+inline Parser::Expression Parser::postfix(bool execute,
+                                          bool constructing) {
   using T = detail::TokenType;
   Expression result = primary(execute);
   bool optionalShortCircuit = false;
   while (runtime_.error_.message[0] == '\0') {
+    switch (token_.type) {
+    case T::OptionalChain:
+    case T::Dot:
+    case T::LeftBracket:
+    case T::LeftParen:
+    case T::PlusPlus:
+    case T::MinusMinus:
+      break;
+    default:
+      if (!constructing)
+        return result; // Most values have no suffix.
+    }
     if (accept(T::OptionalChain)) {
       const ValueType type = runtime_.typeOf(result.value);
       optionalShortCircuit = optionalShortCircuit ||
                              (execute && (type == ValueType::Null ||
                                           type == ValueType::Undefined));
       const bool run = execute && !optionalShortCircuit;
-      if (identifierToken(token_.type)) {
+      if (propertyName(token_.type)) {
         const detail::Token key = token_;
         advance();
         const Value receiver = result.value;
@@ -5795,73 +6006,13 @@ inline Parser::Expression Parser::postfix(bool execute) {
         result.reference.numeric = false;
         continue;
       }
-      if (accept(T::LeftBracket)) {
-        Expression keyExpression = sequence(run);
-        expect(T::RightBracket, ErrorCode{55});
-        const Value receiver = result.value;
-        Value propertyValue = runtime_.undefined();
-        Runtime::NameRef name;
-        int64_t index = 0;
-        bool numeric = false;
-        if (run) {
-          runtime_.getIndex(receiver, keyExpression.value, &propertyValue,
-                            &name, &index, &numeric);
-        }
-        result.value = propertyValue;
-        result.reference.kind = ReferenceKind::Property;
-        result.reference.receiver = receiver;
-        result.reference.name = name;
-        result.reference.index = index;
-        result.reference.numeric = numeric;
-        continue;
-      }
-      if (token_.type == T::LeftParen) {
-        const size_t callOffset = token_.start;
-        advance();
-        Value arguments[24];
-        size_t count = 0;
-        if (token_.type != T::RightParen) {
-          do {
-            const bool spread = accept(T::Ellipsis);
-            Expression argument = assignment(run);
-            if (run) {
-              if (spread) {
-                appendSpread(argument.value, arguments, count,
-                             sizeof(arguments) / sizeof(arguments[0]));
-              } else if (count < sizeof(arguments) / sizeof(arguments[0])) {
-                arguments[count++] = argument.value;
-              } else {
-                syntax(ErrorCode{64});
-              }
-            }
-          } while (accept(T::Comma));
-        }
-        expect(T::RightParen, ErrorCode{53});
-        if (count > runtime_.options_.maxCallArguments ||
-            count > sizeof(arguments) / sizeof(arguments[0])) {
-          syntax(ErrorCode{64});
-        } else if (run) {
-          result.value = runtime_.callValue(
-              result.value,
-              result.reference.kind == ReferenceKind::Property
-                  ? result.reference.receiver
-                  : runtime_.undefined(),
-              arguments, count);
-          if (runtime_.error_.message[0] != '\0' &&
-              runtime_.error_.line == 0) {
-            runtime_.setErrorLocation(source_, callOffset);
-          }
-        } else {
-          result.value = runtime_.undefined();
-        }
-        result.reference = Reference{};
-        continue;
-      }
+      if (token_.type == T::LeftBracket || token_.type == T::LeftParen)
+        continue; // Handled below; a short circuit leaves it unexecuted.
       syntax(ErrorCode{65});
       return result;
     }
     if (accept(T::Dot)) {
-      if (!identifierToken(token_.type)) {
+      if (!propertyName(token_.type)) {
         syntax(ErrorCode{66});
         return result;
       }
@@ -5900,12 +6051,18 @@ inline Parser::Expression Parser::postfix(bool execute) {
       result.reference.numeric = numeric;
       continue;
     }
-    if (token_.type == T::LeftParen) {
+    if (token_.type == T::LeftParen || constructing) {
+      // `new Name` without parentheses still calls the constructor.
+      const bool parenthesized = token_.type == T::LeftParen;
+      constructing = false;
       const size_t callOffset = token_.start;
-      advance();
+      if (parenthesized)
+        advance();
       Value arguments[24];
       size_t count = 0;
-      if (token_.type != T::RightParen) {
+      Runtime::PinScope pins(runtime_);
+      pins.add(result.reference.receiver);
+      if (parenthesized && token_.type != T::RightParen) {
         do {
           const bool run = execute && !optionalShortCircuit;
           const bool spread = accept(T::Ellipsis);
@@ -5922,11 +6079,13 @@ inline Parser::Expression Parser::postfix(bool execute) {
                 break;
               }
               arguments[count++] = argument.value;
+              pins.add(argument.value);
             }
           }
         } while (accept(T::Comma));
       }
-      expect(T::RightParen, ErrorCode{53});
+      if (parenthesized)
+        expect(T::RightParen, ErrorCode{53});
       if (execute && !optionalShortCircuit &&
           runtime_.error_.message[0] == '\0') {
         result.value = runtime_.callValue(
@@ -5945,7 +6104,8 @@ inline Parser::Expression Parser::postfix(bool execute) {
       result.reference = Reference{};
       continue;
     }
-    if (token_.type == T::PlusPlus || token_.type == T::MinusMinus) {
+    if ((token_.type == T::PlusPlus || token_.type == T::MinusMinus) &&
+        !token_.newlineBefore) {
       const T operation = token_.type;
       advance();
       if (execute && !optionalShortCircuit) {
@@ -5966,12 +6126,11 @@ inline Parser::Expression Parser::postfix(bool execute) {
 inline Parser::Expression Parser::unary(bool execute) {
   using T = detail::TokenType;
   const T operation = token_.type;
-  if (operation == T::New) {
-    // Constructors are value factories in PocketInkJS; `new` is a compatibility
-    // alias and deliberately does not add prototypes or `this` allocation.
+  // Constructors are value factories in PocketInkJS; `new` is a compatibility
+  // alias and deliberately does not add prototypes or `this` allocation.
+  const bool constructing = operation == T::New;
+  if (constructing)
     advance();
-    return unary(execute);
-  }
   if (operation == T::Await) {
     if (!asyncBody_) {
       syntax(ErrorCode{67});
@@ -6055,7 +6214,7 @@ inline Parser::Expression Parser::unary(bool execute) {
     }
     return {runtime_.makeString(typeName)};
   }
-  return postfix(execute);
+  return postfix(execute, constructing);
 }
 
 inline Parser::Expression
@@ -6134,6 +6293,9 @@ Parser::binary(bool execute, BinaryPrecedence minimumPrecedence) {
             ? operationPrecedence
             : static_cast<BinaryPrecedence>(
                   static_cast<uint8_t>(operationPrecedence) + 1U);
+    Runtime::PinScope pins(runtime_);
+    if (runRight)
+      pins.add(result.value);
     const Expression right = binary(runRight, rightPrecedence);
     if (operation == T::LogicalAnd || operation == T::LogicalOr ||
         operation == T::Nullish) {
@@ -6180,6 +6342,22 @@ inline bool Parser::store(const Reference &reference, Value value) {
   }
   syntax(ErrorCode{68});
   return false;
+}
+
+// The right side of `+=` may have moved the old string to another variable.
+inline bool Parser::holds(const Reference &reference, Value value) {
+  Value current = runtime_.undefined();
+  if (reference.kind == ReferenceKind::Binding) {
+    current = runtime_.bindings_[reference.binding].value;
+  } else if (reference.kind == ReferenceKind::Property) {
+    current = reference.numeric
+                  ? runtime_.arrayAt(reference.receiver,
+                                     static_cast<size_t>(reference.index))
+                  : runtime_.getProperty(reference.receiver,
+                                         reference.name.data,
+                                         reference.name.length);
+  }
+  return current.bits == value.bits;
 }
 
 inline bool Parser::patternAssignmentAhead() const {
@@ -6259,6 +6437,7 @@ inline bool Parser::pattern(Value value, PatternMode mode, bool execute) {
     }
     advance();
     size_t index = 0;
+    uint32_t cursor = 0; // Unused: Maps are rejected above.
     while (token_.type != T::RightBracket && token_.type != T::End &&
            runtime_.error_.message[0] == '\0') {
       if (accept(T::Comma)) {
@@ -6272,7 +6451,7 @@ inline bool Parser::pattern(Value value, PatternMode mode, bool execute) {
           for (size_t i = index;
                i < length && runtime_.error_.message[0] == '\0'; i++) {
             Value item;
-            iterableAt(value, i, &item);
+            iterableAt(value, i, cursor, &item);
             runtime_.arrayPush(rest, item);
           }
         }
@@ -6283,7 +6462,7 @@ inline bool Parser::pattern(Value value, PatternMode mode, bool execute) {
       }
       Value element = runtime_.undefined();
       if (execute)
-        iterableAt(value, index, &element);
+        iterableAt(value, index, cursor, &element);
       if (!pattern(element, mode, execute))
         break;
       index++;
@@ -6342,7 +6521,7 @@ inline bool Parser::pattern(Value value, PatternMode mode, bool execute) {
       char numericKey[32] = {};
       Value allocatedKey = runtime_.undefined();
       const bool identifierKey = identifierToken(token_.type);
-      if (identifierKey) {
+      if (propertyName(token_.type)) {
         key = source_ + token_.start;
         keyLength = token_.length;
       } else if (token_.type == T::String) {
@@ -6445,14 +6624,7 @@ inline Parser::Expression Parser::assignment(bool execute) {
   }
   Expression left = conditional(execute);
   const T operation = token_.type;
-  if (operation != T::Assign && operation != T::PlusAssign &&
-      operation != T::MinusAssign && operation != T::StarAssign &&
-      operation != T::SlashAssign && operation != T::PercentAssign &&
-      operation != T::AndAssign && operation != T::OrAssign &&
-      operation != T::XorAssign && operation != T::ShiftLeftAssign &&
-      operation != T::ShiftRightAssign &&
-      operation != T::ShiftRightUnsignedAssign &&
-      operation != T::NullishAssign) {
+  if (operation < T::Assign || operation > T::NullishAssign) {
     return left;
   }
   NestingGuard nesting(*this);
@@ -6461,20 +6633,32 @@ inline Parser::Expression Parser::assignment(bool execute) {
   }
   advance();
   const ValueType leftType = runtime_.typeOf(left.value);
-  const bool nullishAssignment = operation == T::NullishAssign;
-  const bool assignRight = execute &&
-                           (!nullishAssignment || leftType == ValueType::Null ||
-                            leftType == ValueType::Undefined);
-  Expression right = assignment(assignRight);
+  // `??=`, `||=` and `&&=` evaluate and store the right side only when needed.
+  const bool conditionalAssignment = operation >= T::LogicalAndAssign;
+  bool assignRight = execute;
+  if (execute && operation == T::NullishAssign)
+    assignRight = leftType == ValueType::Null ||
+                  leftType == ValueType::Undefined;
+  else if (execute && conditionalAssignment)
+    assignRight = runtime_.isTruthy(left.value) ==
+                  (operation == T::LogicalAndAssign);
+  Expression right;
+  {
+    Runtime::PinScope pins(runtime_);
+    if (assignRight && operation != T::Assign)
+      pins.add(left.value);
+    right = assignment(assignRight);
+  }
   if (!execute) {
     return {runtime_.undefined()};
   }
-  if (nullishAssignment && !assignRight) {
+  if (!assignRight) {
     left.reference = Reference{};
     return left;
   }
   Value value = right.value;
-  if (operation != T::Assign && operation != T::NullishAssign) {
+  bool appended = false;
+  if (operation != T::Assign && !conditionalAssignment) {
     T binary = T::Plus;
     if (operation == T::MinusAssign)
       binary = T::Minus;
@@ -6484,6 +6668,8 @@ inline Parser::Expression Parser::assignment(bool execute) {
       binary = T::Slash;
     else if (operation == T::PercentAssign)
       binary = T::Percent;
+    else if (operation == T::PowerAssign)
+      binary = T::Power;
     else if (operation == T::AndAssign)
       binary = T::And;
     else if (operation == T::OrAssign)
@@ -6498,17 +6684,19 @@ inline Parser::Expression Parser::assignment(bool execute) {
       binary = T::ShiftRightUnsigned;
     const bool nestedDelimiter =
         token_.type == T::RightParen || token_.type == T::RightBracket ||
-        token_.type == T::RightBrace || token_.type == T::Comma ||
-        token_.type == T::Colon;
+        token_.type == T::Comma || token_.type == T::Colon;
     const bool standaloneAssignment = token_.type == T::Semicolon ||
+                                      token_.type == T::RightBrace ||
                                       token_.type == T::End ||
                                       (token_.newlineBefore && !nestedDelimiter);
-    if (operation != T::PlusAssign || !standaloneAssignment ||
-        !runtime_.appendStringAssignment(left.value, right.value, &value)) {
+    appended = operation == T::PlusAssign && standaloneAssignment &&
+               holds(left.reference, left.value) &&
+               runtime_.appendStringAssignment(left.value, right.value, &value);
+    if (!appended)
       value = applyBinary(binary, left.value, right.value, true);
-    }
   }
-  store(left.reference, value);
+  if (store(left.reference, value) && appended)
+    runtime_.claimString(value);
   return {value};
 }
 
@@ -6539,13 +6727,19 @@ inline Value Parser::applyBinary(detail::TokenType operation, Value left,
     bool equal = runtime_.strictEqual(left, right);
     const ValueType a = runtime_.typeOf(left);
     const ValueType b = runtime_.typeOf(right);
-    if (!equal && ((a == ValueType::Null && b == ValueType::Undefined) ||
-                   (a == ValueType::Undefined && b == ValueType::Null))) {
-      equal = true;
-    } else if (!equal && a != b) {
-      const double x = runtime_.toNumber(left);
-      const double y = runtime_.toNumber(right);
-      equal = !std::isnan(x) && !std::isnan(y) && x == y;
+    if (!equal && a != b) {
+      // null and undefined equal each other and nothing else.
+      const bool leftMissing =
+          a == ValueType::Null || a == ValueType::Undefined;
+      const bool rightMissing =
+          b == ValueType::Null || b == ValueType::Undefined;
+      if (leftMissing || rightMissing) {
+        equal = leftMissing && rightMissing;
+      } else {
+        const double x = runtime_.toNumber(left);
+        const double y = runtime_.toNumber(right);
+        equal = !std::isnan(x) && !std::isnan(y) && x == y;
+      }
     }
     return runtime_.boolean(operation == T::Equal ? equal : !equal);
   }
@@ -6712,9 +6906,8 @@ inline Parser::Flow Parser::statement(bool execute) {
     return block(execute);
   case T::Let:
   case T::Var:
-    return declaration(execute, false);
   case T::Const:
-    return declaration(execute, true);
+    return declaration(execute);
   case T::Function:
     return functionDeclaration(execute, false);
   case T::Import:
@@ -6771,7 +6964,59 @@ inline Parser::Flow Parser::statement(bool execute) {
   }
 }
 
+inline detail::SkipSpan *Parser::skipSpan(uint32_t begin) const {
+  if (runtime_.skipSpans_ == nullptr)
+    return nullptr;
+  const uint32_t hash = (sourceOffset_ ^ begin) * UINT32_C(2654435761);
+  return &runtime_.skipSpans_[(hash >> 16U) & runtime_.skipSpanMask_];
+}
+
+// Moves to the closing brace of the block opened at begin, if it is known.
+inline bool Parser::jumpToBlockEnd(uint32_t begin) {
+  const detail::SkipSpan *span = skipSpan(begin);
+  if (span == nullptr || span->source != sourceOffset_ ||
+      span->begin != begin || span->end >= end_)
+    return false;
+  if (token_.start < span->end) {
+    lexer_.seek(span->end);
+    advance();
+  }
+  return true;
+}
+
+inline void Parser::rememberBlockEnd(uint32_t begin) {
+  detail::SkipSpan *span = skipSpan(begin);
+  if (span != nullptr && token_.type == detail::TokenType::RightBrace &&
+      runtime_.error_.message[0] == '\0')
+    *span = {sourceOffset_, begin, token_.start};
+}
+
+// Steps over the remaining statements of the block opened at begin. They are
+// parsed the first time, so syntax errors in them are still reported.
+inline void Parser::skipStatements(uint32_t begin) {
+  if (jumpToBlockEnd(begin))
+    return;
+  while (token_.type != detail::TokenType::RightBrace &&
+         token_.type != detail::TokenType::End &&
+         runtime_.error_.message[0] == '\0') {
+    statement(false);
+  }
+  rememberBlockEnd(begin);
+}
+
+// Skips a braced function body and returns the span between its braces.
+inline Parser::Span Parser::skipBody() {
+  const uint32_t begin = token_.start;
+  advance(); // {
+  Span body{token_.start, 0};
+  skipStatements(begin);
+  body.end = token_.start;
+  expect(detail::TokenType::RightBrace, ErrorCode{49});
+  return body;
+}
+
 inline Parser::Flow Parser::block(bool execute, bool createScope) {
+  const uint32_t begin = token_.start;
   expect(detail::TokenType::LeftBrace, ErrorCode{72});
   const uint16_t marker =
       execute && createScope ? runtime_.enterScope() : runtime_.bindingCount_;
@@ -6779,11 +7024,11 @@ inline Parser::Flow Parser::block(bool execute, bool createScope) {
   while (token_.type != detail::TokenType::RightBrace &&
          token_.type != detail::TokenType::End &&
          runtime_.error_.message[0] == '\0') {
-    const bool run = execute && result.kind == FlowKind::Normal;
-    Flow next = statement(run);
-    if (run) {
-      result = next;
+    if (!execute || result.kind != FlowKind::Normal) {
+      skipStatements(begin);
+      break;
     }
+    result = statement(true);
   }
   expect(detail::TokenType::RightBrace, ErrorCode{49});
   if (execute && createScope) {
@@ -6792,9 +7037,10 @@ inline Parser::Flow Parser::block(bool execute, bool createScope) {
   return result;
 }
 
-inline Parser::Flow Parser::declaration(bool execute, bool constant,
-                                        bool consumeEnd) {
-  advance(); // let / const
+inline Parser::Flow Parser::declaration(bool execute, bool consumeEnd) {
+  const bool constant = token_.type == detail::TokenType::Const;
+  const bool variable = token_.type == detail::TokenType::Var;
+  advance(); // let / var / const
   do {
     if (token_.type == detail::TokenType::LeftBracket ||
         token_.type == detail::TokenType::LeftBrace) {
@@ -6829,11 +7075,13 @@ inline Parser::Flow Parser::declaration(bool execute, bool constant,
       return {FlowKind::Normal, runtime_.undefined()};
     }
     if (execute && runtime_.error_.message[0] == '\0') {
-      runtime_.defineBinding(
-          Runtime::NameRef{source_ + nameToken.start,
-                           static_cast<uint16_t>(nameToken.length),
-                           sourceOffset_},
-          value, constant);
+      const Runtime::NameRef name{source_ + nameToken.start,
+                                  static_cast<uint16_t>(nameToken.length),
+                                  sourceOffset_};
+      if (variable)
+        runtime_.defineVariable(name, initialized ? &value : nullptr);
+      else
+        runtime_.defineBinding(name, value, constant);
     }
   } while (accept(detail::TokenType::Comma));
   if (consumeEnd) {
@@ -7114,7 +7362,10 @@ inline Parser::Flow Parser::switchStatement(bool execute) {
   advance();
   expect(T::LeftParen, ErrorCode{50});
   const Value discriminant = sequence(execute).value;
+  Runtime::PinScope pins(runtime_);
+  pins.add(discriminant);
   expect(T::RightParen, ErrorCode{53});
+  const uint32_t open = token_.start;
   expect(T::LeftBrace, ErrorCode{72});
   const uint32_t bodyBegin = token_.start;
   uint32_t selected = UINT32_MAX;
@@ -7122,7 +7373,8 @@ inline Parser::Flow Parser::switchStatement(bool execute) {
   bool matched = false;
   bool hasDefault = false;
 
-  while (token_.type != T::RightBrace && token_.type != T::End &&
+  const bool skipped = !execute && jumpToBlockEnd(open);
+  while (!skipped && token_.type != T::RightBrace && token_.type != T::End &&
          runtime_.error_.message[0] == '\0') {
     if (accept(T::Case)) {
       Value candidate = sequence(execute && !matched).value;
@@ -7145,6 +7397,7 @@ inline Parser::Flow Parser::switchStatement(bool execute) {
     }
     statement(false);
   }
+  rememberBlockEnd(open);
   const uint32_t bodyEnd = token_.start;
   expect(T::RightBrace, ErrorCode{49});
   if (!execute || runtime_.error_.message[0] != '\0')
@@ -7189,9 +7442,10 @@ inline Parser::Span Parser::captureStatement() {
   return {begin, token_.start};
 }
 
-inline Parser::Flow Parser::executeStatementSpan(Span span, bool loopBody) {
+inline Parser::Flow Parser::executeStatementSpan(Span span, bool loopBody,
+                                                 bool switchBody) {
   Parser nested(runtime_, sourceOffset_, span.begin, span.end, functionBody_,
-                loopBody, asyncBody_);
+                loopBody, asyncBody_, switchBody);
   return nested.statement(true);
 }
 
@@ -7269,6 +7523,18 @@ inline Parser::Flow Parser::doWhileStatement(bool execute) {
   return {FlowKind::Normal, runtime_.undefined()};
 }
 
+inline bool Parser::requireIterable(Value value) {
+  const detail::Tag tag = detail::tagOf(value);
+  if (tag == detail::Tag::Array || tag == detail::Tag::Set ||
+      tag == detail::Tag::String || tag == detail::Tag::Uint8Array ||
+      tag == detail::Tag::Map) {
+    return true;
+  }
+  runtime_.setError(detail::ErrorKind::TypeError, ErrorCode{226}, source_,
+                    token_.start);
+  return false;
+}
+
 inline size_t Parser::iterableLength(Value iterable) const {
   if (detail::tagOf(iterable) == detail::Tag::Array ||
       detail::tagOf(iterable) == detail::Tag::Set) {
@@ -7279,10 +7545,13 @@ inline size_t Parser::iterableLength(Value iterable) const {
   }
   if (detail::tagOf(iterable) == detail::Tag::Uint8Array)
     return runtime_.uint8ArrayLength(iterable);
-  return 0;
+  return runtime_.objectPropertyCount(iterable); // Map
 }
 
-inline bool Parser::iterableAt(Value iterable, size_t index, Value *value) const {
+// Items must be read in order from a zero cursor. A Map fills the array already
+// in `value`, if any, so a loop that never exposes the pair can reuse it.
+inline bool Parser::iterableAt(Value iterable, size_t index, uint32_t &cursor,
+                               Value *value) const {
   if (value == nullptr) {
     return false;
   }
@@ -7308,18 +7577,19 @@ inline bool Parser::iterableAt(Value iterable, size_t index, Value *value) const
     *value = runtime_.uint8ArrayAt(iterable, index);
     return true;
   }
-  return false;
+  Value key;
+  Value item;
+  if (!runtime_.nextProperty(iterable, cursor, &key, &item))
+    return false;
+  if (detail::tagOf(*value) != detail::Tag::Array)
+    *value = runtime_.makeArray(2);
+  return runtime_.arraySet(*value, 0, key) && runtime_.arraySet(*value, 1, item);
 }
 
 inline bool Parser::appendSpread(Value iterable, Value *values, size_t &count,
                                  size_t capacity) {
-  const detail::Tag tag = detail::tagOf(iterable);
-  if (tag != detail::Tag::Array && tag != detail::Tag::Set &&
-      tag != detail::Tag::String && tag != detail::Tag::Uint8Array) {
-    runtime_.setError(detail::ErrorKind::TypeError, ErrorCode{226}, source_,
-                      token_.start);
+  if (!requireIterable(iterable))
     return false;
-  }
   const size_t length = iterableLength(iterable);
   if (length > capacity - (count < capacity ? count : capacity) ||
       length > runtime_.options_.maxCallArguments -
@@ -7329,20 +7599,52 @@ inline bool Parser::appendSpread(Value iterable, Value *values, size_t &count,
     syntax(ErrorCode{64});
     return false;
   }
+  uint32_t cursor = 0;
   for (size_t i = 0; i < length; i++) {
-    if (!iterableAt(iterable, i, &values[count]))
+    if (!iterableAt(iterable, i, cursor, &values[count]))
       return false;
     count++;
   }
   return true;
 }
 
+// for...in keys: object properties in insertion order, or decimal indexes.
+inline size_t Parser::keyCount(Value iterable) const {
+  switch (detail::tagOf(iterable)) {
+  case detail::Tag::Object:
+    return runtime_.objectPropertyCount(iterable);
+  case detail::Tag::Array:
+    return runtime_.arrayLength(iterable);
+  case detail::Tag::Uint8Array:
+    return runtime_.uint8ArrayLength(iterable);
+  case detail::Tag::String:
+    return runtime_.stringView(iterable).size;
+  default:
+    return 0;
+  }
+}
+
+inline bool Parser::keyAt(Value iterable, size_t index, uint32_t &cursor,
+                          Value *key) {
+  if (detail::tagOf(iterable) == detail::Tag::Object) {
+    Value ignored;
+    return runtime_.nextProperty(iterable, cursor, key, &ignored);
+  }
+  *key = runtime_.toStringValue(
+      runtime_.number(static_cast<double>(index)));
+  return runtime_.error_.message[0] == '\0';
+}
+
 inline Parser::Flow Parser::forStatement(bool execute) {
   using T = detail::TokenType;
   advance();
   expect(T::LeftParen, ErrorCode{50});
+  // `var` outlives the loop, which minifiers rely on.
+  const bool variable = token_.type == T::Var;
+  const bool scoped = execute && !variable;
   const uint16_t scopeMarker =
-      execute ? runtime_.enterScope() : runtime_.bindingCount_;
+      scoped ? runtime_.enterScope() : runtime_.bindingCount_;
+  const uint32_t initBegin = token_.start;
   bool declarationInit = token_.type == T::Let || token_.type == T::Var ||
                          token_.type == T::Const;
   bool declarationConst = token_.type == T::Const;
@@ -7372,56 +7674,35 @@ inline Parser::Flow Parser::forStatement(bool execute) {
       const bool enumerateKeys = token_.type == T::In;
       advance();
       Value iterable = assignment(execute).value;
+      if (execute && !enumerateKeys)
+        requireIterable(iterable);
       expect(T::RightParen, ErrorCode{53});
       const Span body = captureStatement();
       int binding = -1;
       if (execute && !destructuringInit && hasFirstName &&
           runtime_.error_.message[0] == '\0') {
-        runtime_.defineBinding(
-            Runtime::NameRef{source_ + firstName.start,
-                             static_cast<uint16_t>(firstName.length),
-                             sourceOffset_},
-            runtime_.undefined(), declarationConst);
-        binding = runtime_.findBinding(
-            Runtime::NameRef{source_ + firstName.start,
-                             static_cast<uint16_t>(firstName.length),
-                             sourceOffset_});
+        const Runtime::NameRef name{source_ + firstName.start,
+                                    static_cast<uint16_t>(firstName.length),
+                                    sourceOffset_};
+        if (variable)
+          runtime_.defineVariable(name, nullptr);
+        else
+          runtime_.defineBinding(name, runtime_.undefined(), declarationConst);
+        binding = runtime_.findBinding(name);
       }
       Flow result{FlowKind::Normal, runtime_.undefined()};
       if (execute && (destructuringInit || binding >= 0)) {
-        size_t length = iterableLength(iterable);
-        if (enumerateKeys) {
-          if (detail::tagOf(iterable) == detail::Tag::Object)
-            length = runtime_.objectPropertyCount(iterable);
-          else if (detail::tagOf(iterable) == detail::Tag::Array ||
-                   detail::tagOf(iterable) == detail::Tag::String ||
-                   detail::tagOf(iterable) == detail::Tag::Uint8Array)
-            length = detail::tagOf(iterable) == detail::Tag::Array
-                         ? runtime_.arrayLength(iterable)
-                     : detail::tagOf(iterable) == detail::Tag::Uint8Array
-                         ? runtime_.uint8ArrayLength(iterable)
-                         : runtime_.stringView(iterable).size;
-          else
-            length = 0;
-        }
+        const size_t length =
+            enumerateKeys ? keyCount(iterable) : iterableLength(iterable);
+        uint32_t cursor = 0;
+        Value item;
         for (size_t i = 0; i < length &&
                            runtime_.error_.message[0] == '\0';
              i++) {
-          Value item;
-          if (enumerateKeys) {
-            if (detail::tagOf(iterable) == detail::Tag::Object) {
-              Value ignored;
-              if (!runtime_.objectPropertyAt(iterable, i, &item, &ignored))
-                break;
-            } else {
-              char key[24];
-              const int count =
-                  std::snprintf(key, sizeof(key), "%lu",
-                                static_cast<unsigned long>(i));
-              item = runtime_.makeString(
-                  key, count > 0 ? static_cast<size_t>(count) : 0);
-            }
-          } else if (!iterableAt(iterable, i, &item)) {
+          if (!destructuringInit)
+            item = Value{}; // The script may keep the previous Map pair.
+          if (enumerateKeys ? !keyAt(iterable, i, cursor, &item)
+                            : !iterableAt(iterable, i, cursor, &item)) {
             break;
           }
           uint16_t iterationMarker = runtime_.bindingCount_;
@@ -7431,7 +7712,7 @@ inline Parser::Flow Parser::forStatement(bool execute) {
                              declarationConst ? PatternMode::DeclareConst
                                               : PatternMode::Declare);
           } else {
-            runtime_.bindings_[binding].value = item;
+            runtime_.bindings_[binding].value = runtime_.share(item);
           }
           Flow flow = executeStatementSpan(body, true);
           if (destructuringInit)
@@ -7445,61 +7726,16 @@ inline Parser::Flow Parser::forStatement(bool execute) {
           }
         }
       }
-      if (execute) {
+      if (scoped) {
         runtime_.leaveScope(scopeMarker);
       }
       return result;
     }
 
-    if (destructuringInit) {
-      if (!accept(T::Assign)) {
-        syntax(ErrorCode{74});
-      } else {
-        Value value = assignment(execute).value;
-        if (execute && runtime_.error_.message[0] == '\0') {
-          applyPatternSpan(destructuringPattern, value,
-                           declarationConst ? PatternMode::DeclareConst
-                                            : PatternMode::Declare);
-        }
-      }
-    } else if (hasFirstName) {
-      Value value = runtime_.undefined();
-      const bool initialized = accept(T::Assign);
-      if (initialized) {
-        value = assignment(execute).value;
-      } else if (declarationConst) {
-        syntax(ErrorCode{74});
-      }
-      if (execute && runtime_.error_.message[0] == '\0') {
-        runtime_.defineBinding(
-            Runtime::NameRef{source_ + firstName.start,
-                             static_cast<uint16_t>(firstName.length),
-                             sourceOffset_},
-            value, declarationConst);
-      }
-      while (accept(T::Comma)) {
-        if (!identifierToken(token_.type)) {
-          syntax(ErrorCode{73});
-          break;
-        }
-        const detail::Token name = token_;
-        advance();
-        Value nextValue = runtime_.undefined();
-        const bool nextInitialized = accept(T::Assign);
-        if (nextInitialized) {
-          nextValue = assignment(execute).value;
-        } else if (declarationConst) {
-          syntax(ErrorCode{74});
-        }
-        if (execute && runtime_.error_.message[0] == '\0') {
-          runtime_.defineBinding(
-              Runtime::NameRef{source_ + name.start,
-                               static_cast<uint16_t>(name.length),
-                               sourceOffset_},
-              nextValue, declarationConst);
-        }
-      }
-    }
+    // A classic loop: go back and run the whole declaration list.
+    lexer_.seek(initBegin);
+    advance();
+    declaration(execute, false);
   } else if (identifierToken(token_.type) &&
              (peekType() == T::Of || peekType() == T::In)) {
     const detail::Token name = token_;
@@ -7507,6 +7743,8 @@ inline Parser::Flow Parser::forStatement(bool execute) {
     const bool enumerateKeys = token_.type == T::In;
     advance();
     Value iterable = assignment(execute).value;
+    if (execute && !enumerateKeys)
+      requireIterable(iterable);
     expect(T::RightParen, ErrorCode{53});
     const Span body = captureStatement();
     Flow result{FlowKind::Normal, runtime_.undefined()};
@@ -7516,36 +7754,15 @@ inline Parser::Flow Parser::forStatement(bool execute) {
     const int binding = execute ? runtime_.findBinding(nameRef) : -1;
     if (execute && binding < 0)
       syntax(ErrorCode{80});
-    size_t length = iterableLength(iterable);
-    if (enumerateKeys) {
-      if (detail::tagOf(iterable) == detail::Tag::Object)
-        length = runtime_.objectPropertyCount(iterable);
-      else if (detail::tagOf(iterable) == detail::Tag::Array)
-        length = runtime_.arrayLength(iterable);
-      else if (detail::tagOf(iterable) == detail::Tag::Uint8Array)
-        length = runtime_.uint8ArrayLength(iterable);
-      else if (detail::tagOf(iterable) == detail::Tag::String)
-        length = runtime_.stringView(iterable).size;
-      else
-        length = 0;
-    }
+    const size_t length =
+        enumerateKeys ? keyCount(iterable) : iterableLength(iterable);
+    uint32_t cursor = 0;
     for (size_t i = 0; execute && binding >= 0 && i < length &&
                        runtime_.error_.message[0] == '\0';
          i++) {
       Value item;
-      if (enumerateKeys) {
-        if (detail::tagOf(iterable) == detail::Tag::Object) {
-          Value ignored;
-          if (!runtime_.objectPropertyAt(iterable, i, &item, &ignored))
-            break;
-        } else {
-          char key[24];
-          const int count = std::snprintf(key, sizeof(key), "%lu",
-                                          static_cast<unsigned long>(i));
-          item = runtime_.makeString(
-              key, count > 0 ? static_cast<size_t>(count) : 0);
-        }
-      } else if (!iterableAt(iterable, i, &item)) {
+      if (enumerateKeys ? !keyAt(iterable, i, cursor, &item)
+                        : !iterableAt(iterable, i, cursor, &item)) {
         break;
       }
       if (!runtime_.assignBinding(static_cast<size_t>(binding), item))
@@ -7602,7 +7819,7 @@ inline Parser::Flow Parser::forStatement(bool execute) {
       }
     }
   }
-  if (execute) {
+  if (scoped) {
     runtime_.leaveScope(scopeMarker);
   }
   return result;
@@ -7671,7 +7888,7 @@ inline Parser::Flow Parser::tryStatement(bool execute) {
   if (!execute || runtime_.error_.message[0] != '\0')
     return {FlowKind::Normal, runtime_.undefined()};
 
-  Flow result = executeStatementSpan(tryBody);
+  Flow result = executeStatementSpan(tryBody, loopBody_, switchBody_);
   if (runtime_.error_.message[0] == '\0')
     return result;
 
@@ -7686,7 +7903,7 @@ inline Parser::Flow Parser::tryStatement(bool execute) {
         exception, false);
   }
   if (runtime_.error_.message[0] == '\0')
-    result = executeStatementSpan(catchBody);
+    result = executeStatementSpan(catchBody, loopBody_, switchBody_);
   runtime_.leaveScope(marker);
   return result;
 }
@@ -7725,7 +7942,7 @@ inline RunResult Runtime::eval(const char *source, size_t length) {
     return {false, undefined()};
   }
   collectGarbage();
-  clearLexerCache();
+  clearSourceCaches();
   Value sourceValue = makeTextBlock(detail::BlockKind::Source,
                                     detail::Tag::Source, source, length);
   const uint32_t sourceBlock = sourceOffset(sourceValue);
@@ -7733,7 +7950,7 @@ inline RunResult Runtime::eval(const char *source, size_t length) {
     return {false, undefined()};
   }
   stepsRemaining_ = options_.maxSteps;
-  running_ = true;
+  beginExecution();
   const uint32_t savedSource = activeSource_;
   activeSource_ = sourceBlock;
   Parser parser(*this, sourceBlock, 0, static_cast<uint32_t>(length));
@@ -7742,7 +7959,7 @@ inline RunResult Runtime::eval(const char *source, size_t length) {
   if (flow.kind != Parser::FlowKind::Normal && error_.message[0] == '\0') {
     setError(ErrorCode{84}, sourceData(sourceBlock), 0);
   }
-  lastResult_ = flow.value;
+  lastResult_ = share(flow.value);
   running_ = false;
   popRoots(1);
   collectGarbage();
@@ -7763,7 +7980,7 @@ inline RunResult Runtime::evalModule(const char *source, size_t length,
     return {false, undefined()};
   }
   collectGarbage();
-  clearLexerCache();
+  clearSourceCaches();
   Value sourceValue = makeTextBlock(detail::BlockKind::Source,
                                     detail::Tag::Source, source, length);
   Value pathValue = makeString(path);
@@ -7775,9 +7992,9 @@ inline RunResult Runtime::evalModule(const char *source, size_t length,
     return {false, undefined()};
   entrySource_ = sourceBlock;
   stepsRemaining_ = options_.maxSteps;
-  running_ = true;
+  beginExecution();
   Value result = executeModule(*module);
-  lastResult_ = result;
+  lastResult_ = share(result);
   running_ = false;
   collectGarbage();
   return {error_.message[0] == '\0',
@@ -7815,9 +8032,9 @@ inline RunResult Runtime::call(Value function, const Value *args,
     }
   }
   stepsRemaining_ = options_.maxSteps;
-  running_ = true;
+  beginExecution();
   Value result = callValue(function, undefined(), args, argc);
-  lastResult_ = result;
+  lastResult_ = share(result);
   running_ = false;
   popRoots(static_cast<uint16_t>(temporaryRootCount_ - rootStart));
   collectGarbageIfNeeded();
@@ -7853,9 +8070,9 @@ inline RunResult Runtime::callIfFunction(const char *name, const Value *args,
     *called = true;
   }
   stepsRemaining_ = options_.maxSteps;
-  running_ = true;
+  beginExecution();
   Value result = callValue(function, undefined(), args, argc);
-  lastResult_ = result;
+  lastResult_ = share(result);
   running_ = false;
   popRoots(static_cast<uint16_t>(temporaryRootCount_ - rootStart));
   collectGarbageIfNeeded();
@@ -7940,13 +8157,7 @@ inline Value Runtime::callValue(Value function, Value receiver,
         return map;
       const detail::Tag sourceTag = detail::tagOf(args[0]);
       if (sourceTag == detail::Tag::Map) {
-        const size_t count = objectPropertyCount(args[0]);
-        for (size_t i = 0; i < count && error_.message[0] == '\0'; i++) {
-          Value key;
-          Value value;
-          objectPropertyAt(args[0], i, &key, &value);
-          mapSet(map, key, value);
-        }
+        copyObjectProperties(map, args[0]);
         return map;
       }
       if (sourceTag != detail::Tag::Array && sourceTag != detail::Tag::Set)
@@ -8052,6 +8263,7 @@ inline Value Runtime::callValue(Value function, Value receiver,
   const uint16_t savedBindingCount = bindingCount_;
   const uint16_t savedFrameBase = frameBase_;
   const uint16_t savedScopeDepth = scopeDepth_;
+  const uint8_t savedParseDepth = parseDepth_;
   const uint32_t savedActiveSource = activeSource_;
   const Value *savedCallArguments = callArguments_;
   const size_t savedCallArgumentCount = callArgumentCount_;
@@ -8064,6 +8276,7 @@ inline Value Runtime::callValue(Value function, Value receiver,
   }
   frameBase_ = bindingCount_;
   scopeDepth_ = 0;
+  parseDepth_ = 0;
   activeSource_ = functionData->source;
   callArguments_ = args;
   callArgumentCount_ = argc;
@@ -8075,6 +8288,7 @@ inline Value Runtime::callValue(Value function, Value receiver,
                           functionData->name.length, functionData->source},
                   function, true);
   }
+  scopeDepth_ = 1; // Parameters and locals may reuse the function's own name.
   for (size_t i = 0; i < functionData->parameterCount; i++) {
     const detail::ParameterSpan &parameter = parameters[i];
     if (parameter.start + parameter.length > sourceLength(functionData->source)) {
@@ -8116,6 +8330,7 @@ inline Value Runtime::callValue(Value function, Value receiver,
   bindingCount_ = savedBindingCount;
   frameBase_ = savedFrameBase;
   scopeDepth_ = savedScopeDepth;
+  parseDepth_ = savedParseDepth;
   activeSource_ = savedActiveSource;
   callArguments_ = savedCallArguments;
   callArgumentCount_ = savedCallArgumentCount;
@@ -8194,13 +8409,38 @@ inline Value Runtime::callBuiltin(detail::BuiltinFunction function,
   case B::ParseInt: {
     Value textValue = toStringValue(argument(0));
     const StringView text = stringView(textValue);
-    int base = argc > 1 ? static_cast<int>(toNumber(argument(1))) : 10;
+    int base = argc > 1 ? detail::toInt32(toNumber(argument(1))) : 0;
+    size_t at = 0;
+    while (at < text.size &&
+           std::isspace(static_cast<unsigned char>(text.data[at])))
+      at++;
+    const bool negative = at < text.size && text.data[at] == '-';
+    if (at < text.size && (negative || text.data[at] == '+'))
+      at++;
+    if (at + 1U < text.size && text.data[at] == '0') {
+      const char prefix = static_cast<char>(text.data[at + 1U] | 0x20);
+      if ((prefix == 'x' && (base == 0 || base == 16)) ||
+          (prefix == 'b' && base == 0)) { // 0b goes beyond JavaScript.
+        base = prefix == 'x' ? 16 : 2;
+        at += 2U;
+      }
+    }
     if (base == 0)
       base = 10;
-    char *end = nullptr;
-    const long parsed = std::strtol(text.data, &end, base);
-    return end == text.data ? detail::boxed(detail::Tag::NumberNaN)
-                            : number(static_cast<double>(parsed));
+    double parsed = 0;
+    const size_t digits = at;
+    for (; at < text.size && base >= 2 && base <= 36; at++) {
+      const char c = text.data[at];
+      const char lower = static_cast<char>(c | 0x20);
+      const int digit = c >= '0' && c <= '9'           ? c - '0'
+                        : lower >= 'a' && lower <= 'z' ? lower - 'a' + 10
+                                                       : 36;
+      if (digit >= base)
+        break;
+      parsed = parsed * base + digit;
+    }
+    return at == digits ? detail::boxed(detail::Tag::NumberNaN)
+                        : number(negative ? -parsed : parsed);
   }
   case B::ParseFloat: {
     Value textValue = toStringValue(argument(0));
@@ -8334,6 +8574,8 @@ inline Value Runtime::callBuiltin(detail::BuiltinFunction function,
     return boolean(detail::tagOf(argument(0)) == detail::Tag::Array);
   case B::ArrayFrom: {
     const Value source = argument(0);
+    if (detail::tagOf(source) == detail::Tag::Map)
+      return callBuiltin(B::MapEntries, source, nullptr, 0);
     Value result = makeArray();
     if (detail::tagOf(source) == detail::Tag::Array ||
         detail::tagOf(source) == detail::Tag::Set) {
@@ -8493,10 +8735,8 @@ inline Value Runtime::callBuiltin(detail::BuiltinFunction function,
     renewObjectIdentity(map);
     while (property != 0 &&
            validOffset(property, detail::BlockKind::Property)) {
-      const uint32_t next = propertyPayload(property)->next;
-      header(property)->kind = detail::BlockKind::Free;
-      hasFreeBlocks_ = true;
-      property = next;
+      propertyPayload(property)->key = undefined();
+      property = propertyPayload(property)->next;
     }
     return undefined();
   }
@@ -8505,25 +8745,19 @@ inline Value Runtime::callBuiltin(detail::BuiltinFunction function,
   case B::MapEntries: {
     if (!requireReceiver(detail::Tag::Map, ErrorCode{107}))
       return undefined();
-    const size_t count = objectPropertyCount(receiver);
-    Value result = makeArray(count);
-    const uint32_t offset =
-        static_cast<uint32_t>(detail::payloadOf(receiver));
-    uint32_t property =
-        static_cast<const detail::ObjectPayload *>(payload(offset))
-            ->firstProperty;
-    size_t index = count;
-    while (property != 0 && index > 0 &&
-           validOffset(property, detail::BlockKind::Property)) {
-      const detail::PropertyPayload *item = propertyPayload(property);
-      Value value = function == B::MapKeys ? item->key : item->value;
+    Value result = makeArray(objectPropertyCount(receiver));
+    uint32_t cursor = 0;
+    Value key;
+    Value item;
+    while (error_.message[0] == '\0' &&
+           nextProperty(receiver, cursor, &key, &item)) {
+      Value value = function == B::MapKeys ? key : item;
       if (function == B::MapEntries) {
         value = makeArray(2);
-        arrayPush(value, item->key);
-        arrayPush(value, item->value);
+        arrayPush(value, key);
+        arrayPush(value, item);
       }
-      arraySet(result, --index, value);
-      property = item->next;
+      arrayPush(result, value);
     }
     return result;
   }
@@ -8569,11 +8803,11 @@ inline Value Runtime::callBuiltin(detail::BuiltinFunction function,
     if (detail::tagOf(object) != detail::Tag::Object)
       return fail(ErrorCode{10});
     Value result = makeArray();
-    const size_t count = objectPropertyCount(object);
-    for (size_t i = 0; i < count; i++) {
-      Value key;
-      Value item;
-      objectPropertyAt(object, i, &key, &item);
+    uint32_t cursor = 0;
+    Value key;
+    Value item;
+    while (error_.message[0] == '\0' &&
+           nextProperty(object, cursor, &key, &item)) {
       if (function == B::ObjectEntries) {
         Value entry = makeArray(2);
         arrayPush(entry, key);
@@ -8591,18 +8825,8 @@ inline Value Runtime::callBuiltin(detail::BuiltinFunction function,
       return fail(ErrorCode{99});
     }
     for (size_t sourceIndex = 1; sourceIndex < argc; sourceIndex++) {
-      const Value source = args[sourceIndex];
-      if (detail::tagOf(source) != detail::Tag::Object) {
-        continue;
-      }
-      const size_t count = objectPropertyCount(source);
-      for (size_t i = 0; i < count; i++) {
-        Value key;
-        Value item;
-        objectPropertyAt(source, i, &key, &item);
-        const StringView text = stringView(key);
-        objectSet(target, text.data, text.size, item);
-      }
+      if (detail::tagOf(args[sourceIndex]) == detail::Tag::Object)
+        copyObjectProperties(target, args[sourceIndex]);
     }
     return target;
   }
@@ -8683,7 +8907,7 @@ inline Value Runtime::callBuiltin(detail::BuiltinFunction function,
     Value *items = valuesData(values);
     std::memmove(items + argc, items, oldLength * sizeof(Value));
     for (size_t i = 0; i < argc; i++)
-      items[i] = args[i];
+      items[i] = share(args[i]);
     values->length = static_cast<uint32_t>(oldLength + argc);
     return number(static_cast<double>(values->length));
   }
@@ -8898,7 +9122,7 @@ inline Value Runtime::callBuiltin(detail::BuiltinFunction function,
                    tail * sizeof(Value));
     }
     for (size_t i = 0; i < insertCount; i++)
-      items[start + i] = args[i + 2U];
+      items[start + i] = share(args[i + 2U]);
     values->length = static_cast<uint32_t>(nextLength);
     return removed;
   }
@@ -9511,16 +9735,6 @@ private:
     return false;
   }
 
-  static int hex(char c) {
-    if (c >= '0' && c <= '9')
-      return c - '0';
-    if (c >= 'a' && c <= 'f')
-      return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F')
-      return c - 'A' + 10;
-    return -1;
-  }
-
   Value string() {
     skip();
     if (position_ >= length_ || text_[position_] != '"') {
@@ -9580,28 +9794,9 @@ private:
         output[written++] = '\t';
         break;
       case 'u': {
-        if (position_ + 4U >= scan)
+        if (!detail::decodeUnicodeEscape(text_, position_, scan - 1U, output,
+                                         written))
           return runtime_.fail(ErrorCode{148});
-        uint32_t codepoint = 0;
-        for (uint8_t i = 0; i < 4; i++) {
-          const int digit = hex(text_[position_++]);
-          if (digit < 0)
-            return runtime_.fail(ErrorCode{148});
-          codepoint = codepoint * 16U + static_cast<uint32_t>(digit);
-        }
-        if (codepoint <= 0x7fU) {
-          output[written++] = static_cast<char>(codepoint);
-        } else if (codepoint <= 0x7ffU) {
-          output[written++] = static_cast<char>(0xc0U | (codepoint >> 6U));
-          output[written++] =
-              static_cast<char>(0x80U | (codepoint & 0x3fU));
-        } else {
-          output[written++] = static_cast<char>(0xe0U | (codepoint >> 12U));
-          output[written++] =
-              static_cast<char>(0x80U | ((codepoint >> 6U) & 0x3fU));
-          output[written++] =
-              static_cast<char>(0x80U | (codepoint & 0x3fU));
-        }
         break;
       }
       default:
@@ -9757,8 +9952,8 @@ inline size_t Runtime::jsonMeasure(Value value, uint32_t *parents,
     }
     return length;
   }
-  if (detail::tagOf(value) == detail::Tag::BuiltinObject)
-    return 2;
+  if (detail::tagOf(value) != detail::Tag::Object)
+    return 2; // Maps and built-in objects have no enumerable properties.
   const uint32_t identity = static_cast<uint32_t>(detail::payloadOf(value));
   for (size_t i = 0; i < depth; i++) {
     if (parents[i] == identity) {
@@ -9768,12 +9963,13 @@ inline size_t Runtime::jsonMeasure(Value value, uint32_t *parents,
   }
   parents[depth] = identity;
   size_t length = 2;
-  const size_t count = objectPropertyCount(value);
-  for (size_t i = 0; i < count; i++) {
-    Value key;
-    Value item;
-    objectPropertyAt(value, i, &key, &item);
-    if (i > 0)
+  uint32_t cursor = 0;
+  Value key;
+  Value item;
+  while (nextProperty(value, cursor, &key, &item)) {
+    if (jsonOmits(item))
+      continue;
+    if (length > 2)
       length++;
     length += jsonMeasure(key, parents, depth + 1U, ok) + 1U;
     length += jsonMeasure(item, parents, depth + 1U, ok);
@@ -9881,13 +10077,16 @@ inline char *Runtime::jsonWrite(Value value, char *out, uint32_t *parents,
   if (detail::tagOf(value) == detail::Tag::Object) {
     const uint32_t identity = static_cast<uint32_t>(detail::payloadOf(value));
     parents[depth] = identity;
-    const size_t count = objectPropertyCount(value);
-    for (size_t i = 0; i < count; i++) {
-      Value key;
-      Value item;
-      objectPropertyAt(value, i, &key, &item);
-      if (i > 0)
+    uint32_t cursor = 0;
+    Value key;
+    Value item;
+    bool first = true;
+    while (nextProperty(value, cursor, &key, &item)) {
+      if (jsonOmits(item))
+        continue;
+      if (!first)
         *out++ = ',';
+      first = false;
       out = jsonWrite(key, out, parents, depth + 1U, ok);
       *out++ = ':';
       out = jsonWrite(item, out, parents, depth + 1U, ok);

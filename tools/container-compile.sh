@@ -79,6 +79,14 @@ append_inflect_symbol_define() {
 }
 COMMON+=("-DENABLE_TTS=$TTS_APPS")
 COMMON+=("-DENABLE_EXTENDED=$EXTENDED")
+# Native stack for PocketInkJS scripts in KB; empty keeps the source default.
+if [[ ! "${POCKETINKJS_STACK_KB:-}" =~ ^[0-9]*$ ]]; then
+  printf 'POCKETINKJS_STACK_KB must be a number, got %q\n' "$POCKETINKJS_STACK_KB" >&2
+  exit 1
+fi
+if [[ -n "${POCKETINKJS_STACK_KB:-}" ]]; then
+  COMMON+=("-DPOCKETINKJS_STACK_KB=$POCKETINKJS_STACK_KB")
+fi
 if [[ "$TTS_APPS" != "0" ]]; then
   COMMON+=(-DLOW_MEMORY_DEVICE -include "$ROOT/src/tts/ggml_config_arduino.h" -I"$ROOT/src/tts/InflectNanoTTS/src" -I"$ROOT/src/tts/InflectNanoTTS/ggml/include" -I"$ROOT/src/tts/InflectNanoTTS/ggml/src" -I"$ROOT/src/tts/InflectNanoTTS/ggml/src/ggml-cpu")
   append_inflect_define INFLECT_USE_ESP_DSP_CONTIG 0 INFLECT_DSP_CONTIG
