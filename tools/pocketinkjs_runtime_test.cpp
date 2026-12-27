@@ -309,6 +309,80 @@ const outlives = block(true) + "," + block(false)
   f.text("outlives", "5,undefined");
 }
 
+// `var` in a body without braces belongs to the function even if it never runs.
+void hoistingFromSkippedBodies() {
+  Fixture f;
+  f.eval(R"JS(
+let failures = ""
+function test(name, run) { if (run() !== "outer") failures += name + " " }
+test("if", () => { var w = "outer"; function f() { if (false) var w = 0; w = "inner" } f(); return w })
+test("else", () => { var w = "outer"; function f() { if (true) {} else var w = 0; w = "inner" } f(); return w })
+test("list", () => { var w = "outer"; function f() { if (false) var a = 1, w = 0; w = "inner" } f(); return w })
+test("pattern", () => { var w = "outer"; function f() { if (false) var {w} = {}; w = "inner" } f(); return w })
+test("if for", () => { var w = "outer"; function f() { if (false) for (var w = 0;;) {} w = "inner" } f(); return w })
+test("if for in", () => { var w = "outer"; function f() { if (false) for (var w in {}) {} w = "inner" } f(); return w })
+test("while", () => { var w = "outer"; function f() { while (false) var w = 0; w = "inner" } f(); return w })
+test("for", () => { var w = "outer"; function f() { for (; false;) var w = 0; w = "inner" } f(); return w })
+test("nested", () => { var w = "outer"; function f() { if (true) if (false) var w = 0; w = "inner" } f(); return w })
+const argument = (function(e) { if (false) var e = 1; return e })("kept")
+)JS");
+  f.text("failures", "");
+  f.text("argument", "kept");
+}
+
+void comparisonsWithNaN() {
+  Fixture f;
+  f.eval(R"JS(
+const nan = [NaN < 1, NaN <= 1, NaN > 1, NaN >= 1, 1 <= NaN, NaN <= NaN, undefined >= 0, "x" <= 1].join()
+const others = [1 <= 1, 2 >= 1, 1 < 2, "2" > 1, null >= 0, "a" <= "b", "b" >= "b", "10" < "9"].join()
+)JS");
+  f.text("nan", "false,false,false,false,false,false,false,false");
+  f.text("others", "true,true,true,true,true,true,true,true");
+}
+
+void promiseFields() {
+  PocketInkJS::Options options;
+  options.maxSteps = 100000000;
+  Fixture f(options);
+  f.eval(R"JS(
+const weak = new WeakMap(), promise = Promise.resolve(1)
+weak.set(promise, "found")
+promise.status = {text: "own"}
+let sum = 0
+for (let i = 0; i < 20000; i++) { const junk = {i, s: "x" + i}; sum += junk.i }
+let settled = 0
+promise.then(v => { settled = v })
+)JS");
+  f.runtime.collectGarbage();
+  f.eval("const kept = weak.get(promise) + ' ' + promise.status.text");
+  f.text("kept", "found own");
+  require(f.runtime.drainJobs().ok, "promise jobs");
+  require(f.number("settled") == 1, "a promise with fields still settles");
+}
+
+// Growing the last string in place must not leave an allocation cursor in it.
+void stringGrowthMovesCursors() {
+  PocketInkJS::Options options;
+  options.maxSteps = 100000000;
+  Fixture f(options);
+  // Whether a cursor lands in the text depends on the exact allocations.
+  f.eval(R"JS(
+let keep=[], bad="";
+for (let round=0; round<300; round++) {
+  let junk=[]; for (let i=0;i<20;i++) junk.push({a:i, s:"k"+i+round});
+  let s="A"+round; 
+  for (let i=0;i<400;i++) { s+="\u0001\u0002zz"+i; if (i%7===0) keep[(round*13+i)%50]={v:"v"+i} }
+  keep[round%50]=s;
+  junk=null;
+  for (let i=0;i<30;i++) { let t={x:i,y:[i,"q"+i]}; if (t.y[0]!==i) bad="corrupt" }
+}
+)JS");
+  f.text("bad", "");
+}
+)JS");
+  f.text("result", "fine");
+}
+
 void prototypes() {
   Fixture f;
   f.eval(R"JS(
@@ -2155,6 +2229,10 @@ int main() {
   skippedCode();
   closures();
   hoisting();
+  hoistingFromSkippedBodies();
+  comparisonsWithNaN();
+  promiseFields();
+  stringGrowthMovesCursors();
   prototypes();
   classes();
   collectionDuringLoops();

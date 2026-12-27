@@ -901,6 +901,7 @@ struct PromisePayload {
   uint8_t state = 0; // 0 pending, 1 fulfilled, 2 rejected, 3 adopted.
   uint8_t queued = 0;
   uint16_t job = 0; // PromiseJob
+  uint32_t extra = 0; // Object with the promise's own fields.
 };
 
 struct DatePayload {
@@ -3146,6 +3147,7 @@ inline Value Runtime::makePromise() {
   promise->state = 0;
   promise->queued = 0;
   promise->job = 0;
+  promise->extra = 0;
   return detail::boxed(detail::Tag::Promise, offset);
 }
 
@@ -3865,6 +3867,10 @@ inline uint32_t *Runtime::extraSlot(Value value) const {
   case detail::Tag::Function:
     return validOffset(offset, detail::BlockKind::Function)
                ? &static_cast<detail::FunctionPayload *>(data)->extra
+               : nullptr;
+  case detail::Tag::Promise:
+    return validOffset(offset, detail::BlockKind::Promise)
+               ? &static_cast<detail::PromisePayload *>(data)->extra
                : nullptr;
   default:
     return nullptr;
@@ -5799,6 +5805,11 @@ inline bool Runtime::appendStringAssignment(Value left, Value right,
                   grownSize - static_cast<size_t>(leftBlock->size));
       leftBlock->size = static_cast<uint32_t>(grownSize);
       heapUsed_ = leftOffset + leftBlock->size;
+      // A cursor at the old end would now point into the text.
+      for (uint32_t &cursor : allocationCursor_) {
+        if (cursor > leftOffset)
+          cursor = heapUsed_;
+      }
       if (heapUsed_ > peakHeapUsed_)
         peakHeapUsed_ = heapUsed_;
     }
@@ -6437,6 +6448,7 @@ inline void Runtime::markAndSweep() {
       markValue(promise->onRejected, workCount, rescan);
       markValue(promise->child, workCount, rescan);
       markOffset(promise->nextJob, workCount, rescan);
+      markOffset(promise->extra, workCount, rescan);
       break;
     }
     case detail::BlockKind::Error: {
@@ -9454,6 +9466,15 @@ inline Value Parser::applyBinary(detail::TokenType operation, Value left,
   }
   if (operation == T::Less || operation == T::LessEqual ||
       operation == T::Greater || operation == T::GreaterEqual) {
+    if (!runtime_.isString(left) || !runtime_.isString(right)) {
+      // Compared as doubles, so that NaN answers false to all of them.
+      const double x = runtime_.toNumber(left);
+      const double y = runtime_.toNumber(right);
+      return runtime_.boolean(operation == T::Less           ? x < y
+                              : operation == T::LessEqual    ? x <= y
+                              : operation == T::Greater      ? x > y
+                                                             : x >= y);
+    }
     const int compared = runtime_.compare(left, right);
     bool answer = operation == T::Less      ? compared < 0
                   : operation == T::LessEqual  ? compared <= 0
@@ -9777,6 +9798,9 @@ inline bool Parser::findDeclarations(Span text, bool functionLevel,
   bool nameNext = false;
   uint32_t listDepth = 0;
   uint32_t listParentheses = 0;
+  bool bodyNext = false; // The next statement is the body of `if` or similar.
+  bool loopIsBody = false;
+  bool mayNotRun = false; // As in `if (a) var b`.
   PatternMode mode = PatternMode::HoistVariable;
   while (runtime_.error_.message[0] == '\0') {
     const char kind = scan.next();
@@ -9786,7 +9810,7 @@ inline bool Parser::findDeclarations(Span text, bool functionLevel,
     if (nameNext) {
       nameNext = false;
       if (kind == Scan::kName) {
-        if ((analyze && depth > 0) ||
+        if ((analyze && (depth > 0 || mayNotRun)) ||
             declarationFound(text, {scan.start, scan.position}, mode, analyze))
           return true;
         previous = kind;
@@ -9797,7 +9821,7 @@ inline bool Parser::findDeclarations(Span text, bool functionLevel,
         const Span group{scan.start, 0};
         scan.skipGroup();
         if (analyze) {
-          if (nested)
+          if (nested || mayNotRun)
             return true;
           Scan names(source_, group.begin, scan.position, true);
           while (names.nextVariable()) {
@@ -9821,6 +9845,8 @@ inline bool Parser::findDeclarations(Span text, bool functionLevel,
         previous == Scan::kLiteral || previous == ')' || previous == ']' ||
         previous == '}' || (previous == Scan::kName && !operatorWord);
     const char before = previous;
+    const bool isBody = bodyNext;
+    bodyNext = false;
     previous = kind;
     switch (kind) {
     case '{':
@@ -9840,6 +9866,7 @@ inline bool Parser::findDeclarations(Span text, bool functionLevel,
       const bool method = operandBefore && before != ')' && !control;
       scan.skipGroup();
       previous = ')';
+      bodyNext = control;
       Scan ahead = scan;
       if (method && ahead.next() == '{') {
         scan = ahead;
@@ -9850,7 +9877,7 @@ inline bool Parser::findDeclarations(Span text, bool functionLevel,
     }
     case ')':
       if (parentheses > 0)
-        parentheses--;
+        bodyNext = --parentheses == 0;
       listing = listing && parentheses >= listParentheses;
       break;
     case '[':
@@ -9940,11 +9967,15 @@ inline bool Parser::findDeclarations(Span text, bool functionLevel,
                : isConst ? PatternMode::HoistConst
                          : PatternMode::HoistLet;
         listing = nameNext = true;
+        mayNotRun = isBody || (parentheses > 0 && loopIsBody);
         listDepth = depth;
         listParentheses = parentheses;
         break;
       }
       loop = scan.is("for");
+      if (loop)
+        loopIsBody = isBody;
+      bodyNext = scan.is("else") || scan.is("do");
       control = scan.is("if") || scan.is("while") || scan.is("switch") ||
                 scan.is("catch");
       static const char *const operators[] = {

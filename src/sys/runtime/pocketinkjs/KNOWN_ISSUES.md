@@ -12,7 +12,6 @@ Remove an entry when it is fixed.
 
 | Issue | | Location |
 |---|---|---|
-| `undefined >= 0` and `NaN <= 1` are true: `compare()` returns 0 for NaN | R | `compare` E:5727, used by `applyBinary` E:9413 |
 | Array methods called on an array-like object, `[].push.call({length: 0}, 1)`, throw; jQuery needs them | R | `ArrayPush` E:12714 |
 | `Number("12abc")` is 12, `Number("  ")` is NaN: `strtod` remainder is unchecked | R | `toNumber` E:2818 |
 | Numbers use `%.15g`: fractions lose digits past the 15th, `1e-7` prints as `1e-07`, `-0` prints `-0` | R | `formatDepth` E:2853 |
