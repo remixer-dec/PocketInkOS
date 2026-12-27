@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -362,25 +363,30 @@ promise.then(v => { settled = v })
 
 // Growing the last string in place must not leave an allocation cursor in it.
 void stringGrowthMovesCursors() {
-  PocketInkJS::Options options;
-  options.maxSteps = 100000000;
-  Fixture f(options);
-  // Whether a cursor lands in the text depends on the exact allocations.
-  f.eval(R"JS(
-let keep=[], bad="";
-for (let round=0; round<300; round++) {
-  let junk=[]; for (let i=0;i<20;i++) junk.push({a:i, s:"k"+i+round});
-  let s="A"+round; 
-  for (let i=0;i<400;i++) { s+="\u0001\u0002zz"+i; if (i%7===0) keep[(round*13+i)%50]={v:"v"+i} }
-  keep[round%50]=s;
-  junk=null;
-  for (let i=0;i<30;i++) { let t={x:i,y:[i,"q"+i]}; if (t.y[0]!==i) bad="corrupt" }
+  const std::string script = R"JS(
+let keep = [], bad = ""
+for (let round = 0; round < 300; round++) {
+  let junk = []
+  for (let i = 0; i < 20; i++) junk.push({a: i, s: "k" + i + round})
+  let s = "A" + round
+  for (let i = 0; i < 400; i++) {
+    s += "\u0001\u0002zz" + i
+    if (i % 7 === 0) keep[(round * 13 + i) % 50] = {v: "v" + i}
+  }
+  keep[round % 50] = s
+  junk = null
+  for (let i = 0; i < 30; i++) { let t = {x: i, y: [i, "q" + i]}; if (t.y[0] !== i) bad = "corrupt" }
 }
-)JS");
-  f.text("bad", "");
-}
-)JS");
-  f.text("result", "fine");
+)JS";
+  // Whether a cursor lands in the text depends on where the heap starts, which
+  // the length of the source moves.
+  for (size_t padding = 256; padding < 512; padding += 64) {
+    PocketInkJS::Options options;
+    options.maxSteps = 100000000;
+    Fixture f(options);
+    f.eval((std::string(padding, ' ') + script).c_str());
+    f.text("bad", "");
+  }
 }
 
 void prototypes() {
