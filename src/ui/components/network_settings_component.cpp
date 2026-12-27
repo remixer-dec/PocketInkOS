@@ -499,7 +499,8 @@ bool NetworkSettingsComponent::handlePowerButton() {
 }
 
 bool NetworkSettingsComponent::update() {
-  bool dirty = page == Page::Input && keyboard.update();
+  bool dirty = page == Page::Input &&
+               (keyboard.update() || remoteTextInputTakeChanged(this));
   if (popupUntil != 0 && static_cast<long>(millis() - popupUntil) >= 0) {
     popup[0] = '\0';
     popupUntil = 0;
