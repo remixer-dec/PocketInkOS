@@ -1283,7 +1283,7 @@ static ijpg_result ijpg_progressive_decode_block(ijpg_jpeg *jpg,
         }
         return IJPG_OK;
       }
-      r = 16;
+      r = 15; /* the 16th zero ends the run below */
     } else if (s == 1) {
       const int bit = ijpg_get_bits(&jpg->bits, 1);
       if (bit < 0) {
@@ -1309,8 +1309,8 @@ static ijpg_result ijpg_progressive_decode_block(ijpg_jpeg *jpg,
         if (r == 0) {
           if (newcoef != 0) {
             *coef = newcoef;
-            k++;
           }
+          k++;
           break;
         }
         r--;

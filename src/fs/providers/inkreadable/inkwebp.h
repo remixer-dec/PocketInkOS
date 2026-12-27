@@ -1717,7 +1717,8 @@ static void iwebp_predict_mb(iwebp_vp8 *vp8, uint16_t mbx, uint16_t mby) {
   const uint8_t have_top = (uint8_t)(mby != 0U);
   const uint8_t have_left = (uint8_t)(mbx != 0U);
   const uint16_t base_x = (uint16_t)(mbx * 16U);
-  const uint8_t top_left = (have_top && have_left) ? vp8->top_left : 127U;
+  const uint8_t top_left =
+      !have_top ? 127U : (have_left ? vp8->top_left : 129U);
   uint8_t dc = 128;
   if (vp8->y_mode == 0U) {
     uint16_t sum = 0;
@@ -1780,7 +1781,12 @@ static void iwebp_predict_4x4(iwebp_vp8 *vp8, uint16_t mbx, uint16_t mby,
     } else if (by == 0U && base_x + i >= vp8->padded_w) {
       top[i] = top[i == 0U ? 0U : i - 1U];
     } else if (by != 0U && bx == 3U && i >= 4U) {
-      top[i] = top[3];
+      /* The row above the macroblock serves all four rows of blocks. */
+      const uint32_t right = (uint32_t)base_x + i;
+      top[i] = mby == 0U ? 127U
+                         : vp8->above[right < vp8->padded_w
+                                          ? right
+                                          : vp8->padded_w - 1U];
     } else if (by == 0U) {
       top[i] = vp8->above[base_x + i];
     } else {
@@ -1802,16 +1808,13 @@ static void iwebp_predict_4x4(iwebp_vp8 *vp8, uint16_t mbx, uint16_t mby,
                         ? vp8->last_right[base_y - 1U]
                         : vp8->mb[(uint16_t)(base_y - 1U) * 16U + bx * 4U -
                                   1U]))
-          : 127U;
-  uint16_t sum = 0;
-  uint8_t count = 0;
+          : (have_top ? 129U : 127U);
+  uint16_t sum = 4;
   for (uint8_t i = 0; i < 4U; i++) {
-    sum += have_top ? top[i] : 0U;
-    sum += have_left ? left[i] : 0U;
+    sum += top[i];
+    sum += left[i];
   }
-  count = (uint8_t)(4U * have_top + 4U * have_left);
-  const uint8_t dc = count != 0U ? (uint8_t)((sum + (count >> 1)) / count)
-                                 : 128U;
+  const uint8_t dc = (uint8_t)(sum >> 3);
   uint8_t *dst = vp8->mb + (uint16_t)base_y * 16U + bx * 4U;
   if (mode == 0U) {
     for (uint8_t y = 0; y < 4U; y++) {
@@ -2700,7 +2703,7 @@ static iwebp_lcolor iwebp_lpredictor(uint8_t mode, const iwebp_limage *image,
   const iwebp_lcolor left = p[y * w + x - 1U];
   const iwebp_lcolor top = p[(y - 1U) * w + x];
   const iwebp_lcolor top_left = p[(y - 1U) * w + x - 1U];
-  const iwebp_lcolor top_right = x + 1U < w ? p[(y - 1U) * w + x + 1U] : top;
+  const iwebp_lcolor top_right = p[(y - 1U) * w + x + 1U];
   if (mode == 0U) {
     return black;
   }
@@ -2966,6 +2969,29 @@ static uint32_t iwebp_vp8l_pixel_cap(const iwebp_output *out) {
              : (uint32_t)IWEBP_MAX_VP8L_PIXELS;
 }
 
+// Undoes the prediction. The first row always builds on the left pixel, the
+// first column on the one above.
+static void iwebp_unfilter_alpha(iwebp_output *out, uint8_t filter) {
+  const size_t width = out->info.width;
+  for (uint32_t y = 0; filter != 0U && y < out->info.height; y++) {
+    uint8_t *row = out->alpha + y * width;
+    for (uint32_t x = (y == 0U); x < width; x++) {
+      const uint8_t left = x != 0U ? row[x - 1U] : 0U;
+      const uint8_t top = y != 0U ? *(row + x - width) : 0U;
+      uint8_t pred = left;
+      if (x == 0U || (y != 0U && filter == 2U)) {
+        pred = top;
+      } else if (y != 0U && filter == 3U) {
+        pred = iwebp_clip_u8((int32_t)left + top - *(row + x - width - 1U));
+      }
+      row[x] = (uint8_t)(row[x] + pred);
+    }
+    if ((y & 15U) == 15U) {
+      IWEBP_COOPERATE();
+    }
+  }
+}
+
 static iwebp_result iwebp_decode_alpha(const uint8_t *data, size_t size,
                                        iwebp_output *out) {
   if (data == NULL || out == NULL || size < 2U) {
@@ -2989,28 +3015,8 @@ static iwebp_result iwebp_decode_alpha(const uint8_t *data, size_t size,
     if (size - 1U < pixels) {
       return IWEBP_ERR_OUT_OF_DATA;
     }
-    const uint8_t *src = data + 1U;
-    for (uint32_t y = 0; y < out->info.height; y++) {
-      for (uint32_t x = 0; x < out->info.width; x++) {
-        const size_t i = (size_t)y * out->info.width + x;
-        const uint8_t left = x != 0U ? out->alpha[i - 1U] : 0U;
-        const uint8_t top = y != 0U ? out->alpha[i - out->info.width] : 0U;
-        const uint8_t top_left =
-            (x != 0U && y != 0U) ? out->alpha[i - out->info.width - 1U] : 0U;
-        uint8_t pred = 0;
-        if (filter == 1U) {
-          pred = left;
-        } else if (filter == 2U) {
-          pred = top;
-        } else if (filter == 3U) {
-          pred = iwebp_clip_u8((int32_t)left + top - top_left);
-        }
-        out->alpha[i] = (uint8_t)(src[i] + pred);
-      }
-      if ((y & 15U) == 15U) {
-        IWEBP_COOPERATE();
-      }
-    }
+    memcpy(out->alpha, data + 1U, pixels);
+    iwebp_unfilter_alpha(out, filter);
     return IWEBP_OK;
   }
 
@@ -3028,6 +3034,7 @@ static iwebp_result iwebp_decode_alpha(const uint8_t *data, size_t size,
   for (uint32_t i = 0; i < pixels; i++) {
     out->alpha[i] = image.pixels[i].g;
   }
+  iwebp_unfilter_alpha(out, filter);
   iwebp_limage_free(&image);
   return IWEBP_OK;
 }
