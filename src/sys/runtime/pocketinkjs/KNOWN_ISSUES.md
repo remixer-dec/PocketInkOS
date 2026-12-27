@@ -19,6 +19,7 @@ Remove an entry when it is fixed.
 | `Math.round(-2.5)` is -3; `Math.min/max` ignore NaN | R | `MathRound` E:12105, `MathMin` E:12129 |
 | `Math.random()` can return exactly 1 | C | `MathRandom` E:12144 |
 | `Date.parse` ignores the time zone and reads `.5` as 5 ms | R | `DateParse` E:12198 |
+| `var {a} = {a: a}` in a function reads an outer `a`; the plain `var a = a` is right | R | `Parser::declaration` E:10120 |
 | `lastIndexOf("")` returns 0 | R | `StringLastIndexOf` E:13504 |
 | `sort` caches a raw item pointer; a comparator that grows the array loses the result | R | `ArraySort` E:12910 |
 
@@ -27,6 +28,8 @@ Remove an entry when it is fixed.
 | Syntax | Location |
 |---|---|
 | `1_000`, `0o17` | `Lexer` E:6695 |
+| Escapes in names, `a.\u0275b`: names are compared as source text | `Lexer::scanNext` E:6754 |
+| Unicode white space and a leading byte order mark; they read as part of a name | `skipTrivia` E:7137 |
 
 ## Async and network
 
