@@ -24,7 +24,13 @@ File openPdfProviderFile(const char *providerId, const char *path) {
 }
 
 void *allocPdfMemory(size_t bytes) {
-  return psram::allocateOrDefault(bytes);
+  // PDF indexes and inflate workspaces are cold/large; never steal DRAM from
+  // the UI, networking, or display paths when PSRAM is exhausted.
+  return psram::allocate(bytes);
+}
+
+void *allocPdfHotMemory(size_t bytes) {
+  return psram::allocateInternalOrPsram(bytes);
 }
 
 void freePdfMemory(void *ptr) { psram::release(ptr); }
@@ -54,6 +60,7 @@ void ensureInkPdfHooks() {
   InkPdfHooks hooks;
   hooks.openFile = openPdfProviderFile;
   hooks.alloc = allocPdfMemory;
+  hooks.hotAlloc = allocPdfHotMemory;
   hooks.free = freePdfMemory;
   hooks.micros = pdfViewerMicros;
   hooks.normalizeText = true;
@@ -201,12 +208,21 @@ void scrollPdfViewer(FileViewerRuntime &runtime, int8_t lines) {
   }
   if (lines < 0) {
     runtime.offset = runtime.offset > 0 ? runtime.offset - 1 : 0;
-  } else if (lines > 0 && runtime.offset + 1 < count) {
-    runtime.offset++;
+  } else if (lines > 0) {
+    if (runtime.offset == UINT32_MAX) {
+      return;
+    }
+    const uint32_t next = runtime.offset + 1U;
+    if (next < count ||
+        inkPdfRequestScreen(runtime.providerId, runtime.path, next)) {
+      runtime.offset = next;
+    }
   }
 }
 
 uint32_t pdfVisibleBytes(const FileViewerRuntime &) { return 1; }
+
+void closePdfViewer() { inkPdfClose(); }
 
 uint16_t pdfViewerPageCount(const char *providerId, const char *path) {
   ensureInkPdfHooks();
@@ -217,6 +233,17 @@ uint16_t pdfViewerPageCount(const char *providerId, const char *path) {
 bool pdfViewerLoading(const char *providerId, const char *path) {
   ensureInkPdfHooks();
   return inkPdfLoading(providerId, path);
+}
+
+bool pdfViewerIndexComplete(const char *providerId, const char *path) {
+  ensureInkPdfHooks();
+  return inkPdfIndexComplete(providerId, path);
+}
+
+bool pdfViewerRequestPage(const char *providerId, const char *path,
+                          uint32_t pageIndex) {
+  ensureInkPdfHooks();
+  return inkPdfRequestScreen(providerId, path, pageIndex);
 }
 
 bool pdfViewerContinueLoading(const char *providerId, const char *path,
@@ -247,8 +274,10 @@ void pdfViewerStatus(const FileViewerRuntime &runtime, char *out,
   const uint16_t page =
       runtime.offset < count ? static_cast<uint16_t>(runtime.offset + 1U)
                              : count;
-  snprintf(out, outSize, "%u/%u", static_cast<unsigned>(page),
-           static_cast<unsigned>(count));
+  snprintf(out, outSize,
+           pdfViewerIndexComplete(runtime.providerId, runtime.path) ? "%u/%u"
+                                                                    : "%u/%u+",
+           static_cast<unsigned>(page), static_cast<unsigned>(count));
 }
 
 const char *const PDF_VIEWER_EXTENSIONS[] = {"pdf"};
@@ -265,4 +294,6 @@ const FileViewerExtension PDF_FILE_VIEWER = {
     nullptr,
     nullptr,
     pdfVisibleBytes,
+    nullptr,
+    closePdfViewer,
 };
