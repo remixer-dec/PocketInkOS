@@ -47,18 +47,23 @@ typedef void (*InkPdfTextLineHandler)(const InkPdfTextLine &line,
 struct InkPdfHooks {
   File (*openFile)(const char *providerId, const char *path) = nullptr;
   void *(*alloc)(size_t bytes) = nullptr;
+  void *(*hotAlloc)(size_t bytes) = nullptr;
   void (*free)(void *ptr) = nullptr;
   uint32_t (*micros)() = nullptr;
   bool normalizeText = false;
 };
 
 void inkPdfSetHooks(const InkPdfHooks &hooks);
+void inkPdfClose();
 InkPdfResult inkPdfOpen(const char *providerId, const char *path,
                         uint32_t *outSize);
 InkPdfResult inkPdfContinueIndex(const char *providerId, const char *path,
                                  uint32_t budgetUs);
 bool inkPdfReady(const char *providerId, const char *path);
 bool inkPdfLoading(const char *providerId, const char *path);
+bool inkPdfIndexComplete(const char *providerId, const char *path);
+bool inkPdfRequestScreen(const char *providerId, const char *path,
+                         uint32_t screen);
 uint8_t inkPdfProgress(const char *providerId, const char *path);
 uint32_t inkPdfScreenCount(const char *providerId, const char *path);
 InkPdfResult inkPdfExtractScreenText(const char *providerId, const char *path,
@@ -81,6 +86,9 @@ InkPdfResult inkPdfExtractScreenText(const char *providerId, const char *path,
 InkPdfHooks inkPdfHooks;
 
 void inkPdfSetHooks(const InkPdfHooks &hooks) {
+  // Release with the allocator that created the active cache before replacing
+  // the hooks, otherwise a later close could use an incompatible free hook.
+  inkPdfClose();
   inkPdfHooks = hooks;
 }
 
@@ -126,42 +134,68 @@ struct PdfCMapEntry {
 };
 
 struct PdfFontMap {
-  char resource[12] = {};
   uint32_t fontObject = 0;
   uint16_t fontGeneration = 0;
-  uint8_t codeBytes = 1;
   uint16_t entryStart = 0;
   uint16_t entryCount = 0;
+  uint8_t codeBytes = 1;
+  char resource[12] = {};
 };
 
 struct PdfPageCache {
-  bool valid = false;
-  bool indexing = false;
-  char providerId[12] = {};
-  char path[288] = {};
   uint32_t size = 0;
   uint32_t searchFrom = 0;
   uint32_t startedAt = 0;
   uint32_t totalDecodeUs = 0;
+  uint32_t screenCount = 0;
+  uint32_t xrefOffset = 0;
+  uint32_t requestedScreen = 0;
   uint16_t streamCount = 0;
   uint16_t candidates = 0;
   uint16_t decoded = 0;
   uint16_t decodeFailed = 0;
   uint16_t noText = 0;
-  uint32_t screenCount = 0;
-  uint8_t fontMapCount = 0;
   uint16_t fontEntryCount = 0;
+  uint8_t fontMapCount = 0;
+  PdfResult failure = PdfResult::Ok;
+  bool valid = false;
+  bool indexing = false;
   bool truncated = false;
+  bool classicXref = false;
+  bool scanComplete = false;
+  char providerId[12] = {};
+  char path[288] = {};
   PdfCMapEntry fontEntries[kMaxPdfCMapEntries];
   PdfFontMap fontMaps[kMaxPdfFontMaps];
   PdfStreamInfo streams[kMaxPdfStreams];
 };
 
-PdfPageCache pdfCache;
+// The page index is cold, viewer-owned state. Keep only its pointer in DRAM;
+// the installed allocator places the cache in PSRAM while a PDF is open.
+PdfPageCache *pdfCache = nullptr;
 
-void resetPdfCache() {
-  pdfCache.~PdfPageCache();
-  new (&pdfCache) PdfPageCache();
+void releasePdfCache() {
+  if (pdfCache == nullptr) {
+    return;
+  }
+  pdfCache->~PdfPageCache();
+  if (inkPdfHooks.free != nullptr) {
+    inkPdfHooks.free(pdfCache);
+  }
+  pdfCache = nullptr;
+}
+
+bool resetPdfCache() {
+  releasePdfCache();
+  if (inkPdfHooks.alloc == nullptr || inkPdfHooks.free == nullptr) {
+    return false;
+  }
+  void *memory = inkPdfHooks.alloc(sizeof(PdfPageCache));
+  if (memory == nullptr) {
+    return false;
+  }
+  pdfCache = new (memory) PdfPageCache();
+  return true;
 }
 
 File inkPdfOpenFile(const char *providerId, const char *path) {
@@ -179,6 +213,11 @@ void *inkPdfMalloc(size_t bytes) {
   return inkPdfHooks.alloc != nullptr ? inkPdfHooks.alloc(bytes) : nullptr;
 }
 
+void *inkPdfHotMalloc(size_t bytes) {
+  return inkPdfHooks.hotAlloc != nullptr ? inkPdfHooks.hotAlloc(bytes)
+                                         : inkPdfMalloc(bytes);
+}
+
 void inkPdfFree(void *ptr) {
   if (ptr != nullptr && inkPdfHooks.free != nullptr) {
     inkPdfHooks.free(ptr);
@@ -187,7 +226,7 @@ void inkPdfFree(void *ptr) {
 
 bool copyText(char *dest, size_t destSize, const char *source) {
   const char *text = source != nullptr ? source : "";
-  if (destSize == 0) {
+  if (dest == nullptr || destSize == 0) {
     return text[0] == '\0';
   }
   const size_t length = strlen(text);
@@ -219,11 +258,11 @@ bool equalsIgnoreCase(const char *left, const char *right) {
 }
 
 const PdfFontMap *fontMapForResource(const char *resource) {
-  if (resource == nullptr || resource[0] == '\0') {
+  if (pdfCache == nullptr || resource == nullptr || resource[0] == '\0') {
     return nullptr;
   }
-  for (uint8_t i = 0; i < pdfCache.fontMapCount; i++) {
-    const PdfFontMap &map = pdfCache.fontMaps[i];
+  for (uint8_t i = 0; i < pdfCache->fontMapCount; i++) {
+    const PdfFontMap &map = pdfCache->fontMaps[i];
     if (map.entryCount > 0 && strcmp(map.resource, resource) == 0) {
       return &map;
     }
@@ -232,15 +271,15 @@ const PdfFontMap *fontMapForResource(const char *resource) {
 }
 
 bool lookupFontChar(const PdfFontMap *map, uint16_t code, char *out) {
-  if (map == nullptr || out == nullptr) {
+  if (pdfCache == nullptr || map == nullptr || out == nullptr) {
     return false;
   }
-  if (map->entryStart > pdfCache.fontEntryCount ||
-      map->entryCount > pdfCache.fontEntryCount - map->entryStart) {
+  if (map->entryStart > pdfCache->fontEntryCount ||
+      map->entryCount > pdfCache->fontEntryCount - map->entryStart) {
     return false;
   }
   for (uint16_t i = 0; i < map->entryCount; i++) {
-    const PdfCMapEntry &entry = pdfCache.fontEntries[map->entryStart + i];
+    const PdfCMapEntry &entry = pdfCache->fontEntries[map->entryStart + i];
     if (entry.code == code) {
       *out = entry.text;
       return true;
@@ -648,6 +687,43 @@ char winAnsiByte(uint8_t byte) {
     return ' ';
   default:
     return byte < 0x20 ? '\0' : '?';
+  }
+}
+
+const char *texLigatureText(uint8_t byte) {
+  // TeX text fonts conventionally place these ligatures below ASCII space.
+  // Restrict the shortcut to literal PDF strings; hex strings commonly use
+  // unrelated custom encodings.
+  switch (byte) {
+  case 0x0b:
+    return "ff";
+  case 0x0c:
+    return "fi";
+  case 0x0d:
+    return "fl";
+  case 0x0e:
+    return "ffi";
+  case 0x0f:
+    return "ffl";
+  default:
+    return nullptr;
+  }
+}
+
+const char *unicodeLigatureText(uint16_t code) {
+  switch (code) {
+  case 0xfb00:
+    return "ff";
+  case 0xfb01:
+    return "fi";
+  case 0xfb02:
+    return "fl";
+  case 0xfb03:
+    return "ffi";
+  case 0xfb04:
+    return "ffl";
+  default:
+    return nullptr;
   }
 }
 
@@ -1087,6 +1163,11 @@ private:
   }
 
   void appendLatinByte(uint8_t byte) {
+    const char *ligature = !hexString ? texLigatureText(byte) : nullptr;
+    if (ligature != nullptr) {
+      appendDecoded(ligature);
+      return;
+    }
     const char c = winAnsiByte(byte);
     if (c != '\0') {
       appendDecoded(c);
@@ -1104,6 +1185,11 @@ private:
             ? static_cast<uint16_t>((utfLead << 8) | byte)
             : static_cast<uint16_t>((byte << 8) | utfLead);
     utfHaveLead = false;
+    const char *ligature = unicodeLigatureText(code);
+    if (ligature != nullptr) {
+      appendDecoded(ligature);
+      return;
+    }
     const char c = unicodeToAscii(code);
     if (c != '\0') {
       appendDecoded(c);
@@ -1134,6 +1220,12 @@ private:
     }
     pending[pendingLen++] = c;
     pending[pendingLen] = '\0';
+  }
+
+  void appendDecoded(const char *text) {
+    while (text != nullptr && *text != '\0') {
+      appendDecoded(*text++);
+    }
   }
 
   void flushPending() {
@@ -1484,9 +1576,12 @@ PdfResult inflateCodes(PdfInflate *inflate, const PdfHuff *lit,
   }
 }
 
-bool fixedTrees(PdfHuff *lit, PdfHuff *dist) {
-  static uint8_t ll[288];
-  static uint8_t dd[32];
+bool fixedTrees(PdfHuff *lit, PdfHuff *dist, uint8_t *lengths) {
+  if (lengths == nullptr) {
+    return false;
+  }
+  uint8_t *ll = lengths;
+  uint8_t *dd = lengths + 288;
   for (uint16_t i = 0; i < 288; i++) {
     ll[i] = i <= 143 ? 8 : (i <= 255 ? 9 : (i <= 279 ? 7 : 8));
   }
@@ -1496,13 +1591,15 @@ bool fixedTrees(PdfHuff *lit, PdfHuff *dist) {
   return huffBuild(lit, ll, 288) && huffBuild(dist, dd, 32);
 }
 
-PdfResult dynamicTrees(PdfInflate *inflate, PdfHuff *lit, PdfHuff *dist) {
+PdfResult dynamicTrees(PdfInflate *inflate, PdfHuff *lit, PdfHuff *dist,
+                       uint8_t *lengths) {
   static const uint8_t order[19] = {16, 17, 18, 0,  8, 7,  9, 6, 10, 5,
                                     11, 4,  12, 3, 13, 2, 14, 1, 15};
   uint8_t clen[19] = {0};
-  static uint8_t lengths[320];
-  PdfHuff *codeTree = static_cast<PdfHuff *>(inkPdfMalloc(sizeof(PdfHuff)));
-  if (codeTree == nullptr) {
+  PdfHuff *codeTree =
+      static_cast<PdfHuff *>(inkPdfHotMalloc(sizeof(PdfHuff)));
+  if (codeTree == nullptr || lengths == nullptr) {
+    inkPdfFree(codeTree);
     return PdfResult::Memory;
   }
 
@@ -1610,6 +1707,9 @@ PdfResult inflateStored(PdfInflate *inflate) {
 }
 
 PdfResult inflateZlib(PdfStreamSource *source, PdfByteOutput *out) {
+  if (source == nullptr || out == nullptr) {
+    return PdfResult::Format;
+  }
   const int cmf = pdfStreamByte(source);
   const int flg = pdfStreamByte(source);
   if (cmf < 0 || flg < 0 || (cmf & 15) != 8 ||
@@ -1621,12 +1721,15 @@ PdfResult inflateZlib(PdfStreamSource *source, PdfByteOutput *out) {
   inflate.source = source;
   inflate.out = out;
   inflate.window = static_cast<uint8_t *>(inkPdfMalloc(32768));
-  PdfHuff *lit = static_cast<PdfHuff *>(inkPdfMalloc(sizeof(PdfHuff)));
-  PdfHuff *dist = static_cast<PdfHuff *>(inkPdfMalloc(sizeof(PdfHuff)));
-  if (inflate.window == nullptr || lit == nullptr || dist == nullptr) {
+  PdfHuff *lit = static_cast<PdfHuff *>(inkPdfHotMalloc(sizeof(PdfHuff)));
+  PdfHuff *dist = static_cast<PdfHuff *>(inkPdfHotMalloc(sizeof(PdfHuff)));
+  uint8_t *lengths = static_cast<uint8_t *>(inkPdfHotMalloc(320));
+  if (inflate.window == nullptr || lit == nullptr || dist == nullptr ||
+      lengths == nullptr) {
     inkPdfFree(inflate.window);
     inkPdfFree(lit);
     inkPdfFree(dist);
+    inkPdfFree(lengths);
     return PdfResult::Memory;
   }
 
@@ -1640,11 +1743,11 @@ PdfResult inflateZlib(PdfStreamSource *source, PdfByteOutput *out) {
       result = inflateStored(&inflate);
     } else {
       if (type == 1) {
-        if (!fixedTrees(lit, dist)) {
+        if (!fixedTrees(lit, dist, lengths)) {
           result = PdfResult::Format;
         }
       } else {
-        result = dynamicTrees(&inflate, lit, dist);
+        result = dynamicTrees(&inflate, lit, dist, lengths);
       }
       if (result == PdfResult::Ok) {
         result = inflateCodes(&inflate, lit, dist);
@@ -1664,12 +1767,16 @@ PdfResult inflateZlib(PdfStreamSource *source, PdfByteOutput *out) {
       inkPdfFree(inflate.window);
       inkPdfFree(lit);
       inkPdfFree(dist);
+      inkPdfFree(lengths);
       return result;
     }
   }
 }
 
 bool readAt(File &file, uint32_t offset, uint8_t *buffer, size_t length) {
+  if (buffer == nullptr && length > 0) {
+    return false;
+  }
   return file.seek(offset) && file.read(buffer, length) == length;
 }
 
@@ -1682,8 +1789,11 @@ int readByteAt(File &file, uint32_t offset) {
 
 bool findPattern(File &file, uint32_t start, uint32_t size, const char *pattern,
                  uint32_t *outOffset) {
+  if (pattern == nullptr || outOffset == nullptr) {
+    return false;
+  }
   const size_t patternLen = strlen(pattern);
-  if (patternLen == 0 || start >= size) {
+  if (patternLen == 0 || patternLen > UINT8_MAX || start >= size) {
     return false;
   }
   uint8_t matched = 0;
@@ -1703,6 +1813,220 @@ bool findPattern(File &file, uint32_t start, uint32_t size, const char *pattern,
       }
     } else {
       matched = static_cast<char>(byte) == pattern[0] ? 1 : 0;
+    }
+  }
+  return false;
+}
+
+bool findLastPattern(File &file, uint32_t start, uint32_t size,
+                     const char *pattern, uint32_t *outOffset) {
+  if (pattern == nullptr) {
+    return false;
+  }
+  const size_t patternLen = strlen(pattern);
+  if (patternLen == 0 || patternLen > UINT8_MAX || start >= size ||
+      outOffset == nullptr ||
+      !file.seek(start)) {
+    return false;
+  }
+
+  bool found = false;
+  uint8_t matched = 0;
+  for (uint32_t offset = start; offset < size; offset++) {
+    const int byte = file.read();
+    if (byte < 0) {
+      return found;
+    }
+    if (static_cast<char>(byte) == pattern[matched]) {
+      matched++;
+      if (matched == patternLen) {
+        *outOffset = offset + 1U - static_cast<uint32_t>(patternLen);
+        found = true;
+        matched = 0;
+      }
+    } else {
+      matched = static_cast<char>(byte) == pattern[0] ? 1 : 0;
+    }
+  }
+  return found;
+}
+
+bool parseUnsigned(const char **cursor, uint32_t *out) {
+  if (cursor == nullptr || *cursor == nullptr || out == nullptr) {
+    return false;
+  }
+  const char *scan = *cursor;
+  while (*scan != '\0' && isspace(static_cast<unsigned char>(*scan))) {
+    scan++;
+  }
+  if (!isdigit(static_cast<unsigned char>(*scan))) {
+    return false;
+  }
+
+  uint32_t value = 0;
+  do {
+    const uint32_t digit = static_cast<uint32_t>(*scan - '0');
+    if (value > (UINT32_MAX - digit) / 10U) {
+      return false;
+    }
+    value = value * 10U + digit;
+    scan++;
+  } while (isdigit(static_cast<unsigned char>(*scan)));
+
+  *cursor = scan;
+  *out = value;
+  return true;
+}
+
+bool readPdfLine(File &file, char *line, size_t lineSize) {
+  if (line == nullptr || lineSize < 2) {
+    return false;
+  }
+
+  size_t length = 0;
+  bool readAny = false;
+  bool truncated = false;
+  for (;;) {
+    const int byte = file.read();
+    if (byte < 0) {
+      break;
+    }
+    readAny = true;
+    if (byte == '\n') {
+      break;
+    }
+    if (byte == '\r') {
+      if (file.peek() == '\n') {
+        file.read();
+      }
+      break;
+    }
+    if (length + 1U < lineSize) {
+      line[length++] = static_cast<char>(byte);
+    } else {
+      truncated = true;
+    }
+  }
+  line[length] = '\0';
+  return readAny && !truncated;
+}
+
+bool locateClassicXref(File &file, uint32_t size, uint32_t *outOffset) {
+  static const char marker[] = "startxref";
+  if (outOffset == nullptr) {
+    return false;
+  }
+  const uint32_t tailStart = size > 2048U ? size - 2048U : 0;
+  uint32_t markerOffset = 0;
+  if (!findLastPattern(file, tailStart, size, marker, &markerOffset) ||
+      !file.seek(markerOffset + sizeof(marker) - 1U)) {
+    return false;
+  }
+
+  int byte = file.read();
+  while (byte >= 0 && isspace(static_cast<unsigned char>(byte))) {
+    byte = file.read();
+  }
+  if (byte < 0 || !isdigit(static_cast<unsigned char>(byte))) {
+    return false;
+  }
+
+  uint32_t offset = 0;
+  do {
+    const uint32_t digit = static_cast<uint32_t>(byte - '0');
+    if (offset > (UINT32_MAX - digit) / 10U) {
+      return false;
+    }
+    offset = offset * 10U + digit;
+    byte = file.read();
+  } while (byte >= 0 && isdigit(static_cast<unsigned char>(byte)));
+
+  uint8_t keyword[4] = {};
+  if (offset > size || size - offset < sizeof(keyword) ||
+      !readAt(file, offset, keyword, sizeof(keyword)) ||
+      memcmp(keyword, "xref", sizeof(keyword)) != 0) {
+    return false;
+  }
+  *outOffset = offset;
+  return true;
+}
+
+bool objectHeaderMatches(File &file, uint32_t size, uint32_t offset,
+                         uint32_t object, uint16_t generation) {
+  char expected[32];
+  const int length = snprintf(expected, sizeof(expected), "%lu %u obj",
+                              static_cast<unsigned long>(object),
+                              static_cast<unsigned>(generation));
+  if (length <= 0 || static_cast<size_t>(length) >= sizeof(expected) ||
+      offset > size || static_cast<uint32_t>(length) >= size - offset ||
+      !file.seek(offset)) {
+    return false;
+  }
+  for (int i = 0; i < length; i++) {
+    if (file.read() != static_cast<uint8_t>(expected[i])) {
+      return false;
+    }
+  }
+  const int next = file.read();
+  return next >= 0 && isspace(static_cast<unsigned char>(next));
+}
+
+bool findClassicXrefObjectOffset(File &file, uint32_t size, uint32_t object,
+                                 uint16_t generation, uint32_t *outOffset) {
+  if (pdfCache == nullptr || !pdfCache->classicXref || outOffset == nullptr ||
+      !file.seek(pdfCache->xrefOffset)) {
+    return false;
+  }
+
+  char line[48];
+  if (!readPdfLine(file, line, sizeof(line)) || strcmp(line, "xref") != 0) {
+    return false;
+  }
+
+  while (readPdfLine(file, line, sizeof(line))) {
+    if (line[0] == '\0') {
+      continue;
+    }
+    if (strncmp(line, "trailer", 7) == 0) {
+      return false;
+    }
+
+    const char *cursor = line;
+    uint32_t first = 0;
+    uint32_t count = 0;
+    if (!parseUnsigned(&cursor, &first) || !parseUnsigned(&cursor, &count) ||
+        count == 0 || first > UINT32_MAX - count) {
+      return false;
+    }
+
+    const bool inSubsection = object >= first && object - first < count;
+    for (uint32_t i = 0; i < count; i++) {
+      if (!readPdfLine(file, line, sizeof(line))) {
+        return false;
+      }
+      if (!inSubsection || i != object - first) {
+        continue;
+      }
+
+      cursor = line;
+      uint32_t offset = 0;
+      uint32_t entryGeneration = 0;
+      if (!parseUnsigned(&cursor, &offset) ||
+          !parseUnsigned(&cursor, &entryGeneration)) {
+        return false;
+      }
+      while (*cursor != '\0' &&
+             isspace(static_cast<unsigned char>(*cursor))) {
+        cursor++;
+      }
+      // Treat the xref as an optional hint: validate its target so stale or
+      // malformed tables safely fall back to the existing linear search.
+      if (*cursor != 'n' || entryGeneration != generation || offset >= size ||
+          !objectHeaderMatches(file, size, offset, object, generation)) {
+        return false;
+      }
+      *outOffset = offset;
+      return true;
     }
   }
   return false;
@@ -1737,6 +2061,9 @@ bool checkedStreamEnd(uint32_t start, uint32_t length, uint32_t size,
 }
 
 bool containsText(const char *text, size_t length, const char *needle) {
+  if (text == nullptr || needle == nullptr) {
+    return false;
+  }
   const size_t needleLen = strlen(needle);
   if (needleLen == 0 || length < needleLen) {
     return false;
@@ -1749,10 +2076,19 @@ bool containsText(const char *text, size_t length, const char *needle) {
   return false;
 }
 
+bool pdfNameBoundary(char c) {
+  return c == '\0' || isspace(static_cast<unsigned char>(c)) ||
+         strchr("()<>[]{}/%", c) != nullptr;
+}
+
 bool parseDirectLength(const char *dict, size_t length, uint32_t *outLength) {
+  if (dict == nullptr || outLength == nullptr) {
+    return false;
+  }
   const char *best = nullptr;
   for (size_t i = 0; i + 7 <= length; i++) {
-    if (memcmp(dict + i, "/Length", 7) == 0) {
+    if (memcmp(dict + i, "/Length", 7) == 0 &&
+        (i + 7 == length || pdfNameBoundary(dict[i + 7]))) {
       best = dict + i + 7;
     }
   }
@@ -1789,9 +2125,13 @@ bool parseDirectLength(const char *dict, size_t length, uint32_t *outLength) {
 
 bool parseLengthReference(const char *dict, size_t length, uint32_t *outObject,
                           uint16_t *outGeneration) {
+  if (dict == nullptr || outObject == nullptr || outGeneration == nullptr) {
+    return false;
+  }
   const char *best = nullptr;
   for (size_t i = 0; i + 7 <= length; i++) {
-    if (memcmp(dict + i, "/Length", 7) == 0) {
+    if (memcmp(dict + i, "/Length", 7) == 0 &&
+        (i + 7 == length || pdfNameBoundary(dict[i + 7]))) {
       best = dict + i + 7;
     }
   }
@@ -1842,39 +2182,41 @@ bool parseLengthReference(const char *dict, size_t length, uint32_t *outObject,
 
 bool resolveIndirectLength(File &file, uint32_t size, uint32_t object,
                            uint16_t generation, uint32_t *outLength) {
+  if (outLength == nullptr) {
+    return false;
+  }
   char pattern[32];
   snprintf(pattern, sizeof(pattern), "%lu %u obj",
            static_cast<unsigned long>(object), static_cast<unsigned>(generation));
 
   uint32_t objectOffset = 0;
-  if (!findPattern(file, 0, size, pattern, &objectOffset)) {
+  if (!findClassicXrefObjectOffset(file, size, object, generation,
+                                   &objectOffset) &&
+      !findPattern(file, 0, size, pattern, &objectOffset)) {
     return false;
   }
-  uint32_t offset = objectOffset + strlen(pattern);
-  while (offset < size) {
-    const int byte = readByteAt(file, offset);
-    if (byte < 0) {
-      return false;
-    }
-    if (!isspace(static_cast<unsigned char>(byte))) {
-      break;
-    }
-    offset++;
+  const size_t patternLength = strlen(pattern);
+  if (objectOffset > size || patternLength > size - objectOffset) {
+    return false;
+  }
+  const uint32_t offset = objectOffset + static_cast<uint32_t>(patternLength);
+  if (offset >= size || !file.seek(offset)) {
+    return false;
   }
 
   uint32_t value = 0;
   bool digit = false;
-  while (offset < size) {
-    const int byte = readByteAt(file, offset);
-    if (byte < 0 || !isdigit(static_cast<unsigned char>(byte))) {
-      break;
-    }
+  int byte = file.read();
+  while (byte >= 0 && isspace(static_cast<unsigned char>(byte))) {
+    byte = file.read();
+  }
+  while (byte >= 0 && isdigit(static_cast<unsigned char>(byte))) {
     if (value > (UINT32_MAX - static_cast<uint32_t>(byte - '0')) / 10U) {
       return false;
     }
     digit = true;
     value = value * 10U + static_cast<uint32_t>(byte - '0');
-    offset++;
+    byte = file.read();
   }
   if (!digit) {
     return false;
@@ -1916,28 +2258,53 @@ bool sameBoundarySignature(const PdfStreamInfo &left, bool firstLeft,
 }
 
 void detectRepeatedBoundaries() {
-  for (uint16_t i = 1; i < pdfCache.streamCount; i++) {
-    PdfStreamInfo &stream = pdfCache.streams[i];
-    if (i + 2 < pdfCache.streamCount &&
-        sameBoundarySignature(stream, true, pdfCache.streams[i + 1], true) &&
-        sameBoundarySignature(stream, true, pdfCache.streams[i + 2], true)) {
+  if (pdfCache == nullptr) {
+    return;
+  }
+  for (uint16_t i = 1; i < pdfCache->streamCount; i++) {
+    PdfStreamInfo &stream = pdfCache->streams[i];
+    if (i + 2 < pdfCache->streamCount &&
+        sameBoundarySignature(stream, true, pdfCache->streams[i + 1], true) &&
+        sameBoundarySignature(stream, true, pdfCache->streams[i + 2], true)) {
       stream.suppressFirst = true;
-    } else if (i + 4 < pdfCache.streamCount &&
-               sameBoundarySignature(stream, true, pdfCache.streams[i + 2],
+    } else if (i + 4 < pdfCache->streamCount &&
+               sameBoundarySignature(stream, true, pdfCache->streams[i + 2],
                                      true) &&
-               sameBoundarySignature(stream, true, pdfCache.streams[i + 4],
+               sameBoundarySignature(stream, true, pdfCache->streams[i + 4],
+                                     true)) {
+      stream.suppressFirst = true;
+    }
+    if (i >= 2 &&
+        sameBoundarySignature(stream, true, pdfCache->streams[i - 1], true) &&
+        sameBoundarySignature(stream, true, pdfCache->streams[i - 2], true)) {
+      stream.suppressFirst = true;
+    } else if (i >= 4 &&
+               sameBoundarySignature(stream, true, pdfCache->streams[i - 2],
+                                     true) &&
+               sameBoundarySignature(stream, true, pdfCache->streams[i - 4],
                                      true)) {
       stream.suppressFirst = true;
     }
 
-    if (i + 2 < pdfCache.streamCount &&
-        sameBoundarySignature(stream, false, pdfCache.streams[i + 1], false) &&
-        sameBoundarySignature(stream, false, pdfCache.streams[i + 2], false)) {
+    if (i + 2 < pdfCache->streamCount &&
+        sameBoundarySignature(stream, false, pdfCache->streams[i + 1], false) &&
+        sameBoundarySignature(stream, false, pdfCache->streams[i + 2], false)) {
       stream.suppressLast = true;
-    } else if (i + 4 < pdfCache.streamCount &&
-               sameBoundarySignature(stream, false, pdfCache.streams[i + 2],
+    } else if (i + 4 < pdfCache->streamCount &&
+               sameBoundarySignature(stream, false, pdfCache->streams[i + 2],
                                      false) &&
-               sameBoundarySignature(stream, false, pdfCache.streams[i + 4],
+               sameBoundarySignature(stream, false, pdfCache->streams[i + 4],
+                                     false)) {
+      stream.suppressLast = true;
+    }
+    if (i >= 2 &&
+        sameBoundarySignature(stream, false, pdfCache->streams[i - 1], false) &&
+        sameBoundarySignature(stream, false, pdfCache->streams[i - 2], false)) {
+      stream.suppressLast = true;
+    } else if (i >= 4 &&
+               sameBoundarySignature(stream, false, pdfCache->streams[i - 2],
+                                     false) &&
+               sameBoundarySignature(stream, false, pdfCache->streams[i - 4],
                                      false)) {
       stream.suppressLast = true;
     }
@@ -2041,6 +2408,9 @@ PdfResult parseStream(File &file, const PdfStreamInfo &stream,
 
 bool findObjectOffset(File &file, uint32_t size, uint32_t object,
                       uint16_t generation, uint32_t *outOffset) {
+  if (findClassicXrefObjectOffset(file, size, object, generation, outOffset)) {
+    return true;
+  }
   char pattern[32];
   snprintf(pattern, sizeof(pattern), "%lu %u obj",
            static_cast<unsigned long>(object), static_cast<unsigned>(generation));
@@ -2049,6 +2419,10 @@ bool findObjectOffset(File &file, uint32_t size, uint32_t object,
 
 bool parseObjectRefAfterKey(const char *text, size_t length, const char *key,
                             uint32_t *outObject, uint16_t *outGeneration) {
+  if (text == nullptr || key == nullptr || outObject == nullptr ||
+      outGeneration == nullptr) {
+    return false;
+  }
   const size_t keyLen = strlen(key);
   const char *best = nullptr;
   for (size_t i = 0; i + keyLen <= length; i++) {
@@ -2102,31 +2476,34 @@ bool parseObjectRefAfterKey(const char *text, size_t length, const char *key,
 
 bool addCMapEntry(PdfFontMap &map, uint16_t code, uint8_t codeBytes,
                   uint16_t unicode) {
+  if (pdfCache == nullptr) {
+    return false;
+  }
   const char c = unicodeToAscii(unicode);
   if (c == '\0') {
     return true;
   }
-  if (map.entryStart > pdfCache.fontEntryCount ||
-      map.entryCount > pdfCache.fontEntryCount - map.entryStart) {
+  if (map.entryStart > pdfCache->fontEntryCount ||
+      map.entryCount > pdfCache->fontEntryCount - map.entryStart) {
     return false;
   }
   for (uint16_t i = 0; i < map.entryCount; i++) {
-    PdfCMapEntry &entry = pdfCache.fontEntries[map.entryStart + i];
+    PdfCMapEntry &entry = pdfCache->fontEntries[map.entryStart + i];
     if (entry.code == code) {
       entry.text = c;
       return true;
     }
   }
-  if (pdfCache.fontEntryCount >= kMaxPdfCMapEntries) {
+  if (pdfCache->fontEntryCount >= kMaxPdfCMapEntries) {
     return false;
   }
   if (codeBytes > map.codeBytes) {
     map.codeBytes = codeBytes;
   }
   if (map.entryCount == 0) {
-    map.entryStart = pdfCache.fontEntryCount;
+    map.entryStart = pdfCache->fontEntryCount;
   }
-  PdfCMapEntry &entry = pdfCache.fontEntries[pdfCache.fontEntryCount++];
+  PdfCMapEntry &entry = pdfCache->fontEntries[pdfCache->fontEntryCount++];
   entry.code = code;
   entry.text = c;
   map.entryCount++;
@@ -2134,7 +2511,8 @@ bool addCMapEntry(PdfFontMap &map, uint16_t code, uint8_t codeBytes,
 }
 
 bool parseHexToken(const char *token, uint16_t *value, uint8_t *byteCount) {
-  if (token == nullptr || token[0] != '<' || token[1] == '<') {
+  if (token == nullptr || value == nullptr || byteCount == nullptr ||
+      token[0] != '<' || token[1] == '<') {
     return false;
   }
   uint32_t out = 0;
@@ -2168,6 +2546,9 @@ bool parseHexToken(const char *token, uint16_t *value, uint8_t *byteCount) {
 
 bool nextCMapToken(const char *data, size_t length, size_t *pos, char *token,
                    size_t tokenSize) {
+  if (data == nullptr || pos == nullptr || token == nullptr) {
+    return false;
+  }
   while (*pos < length) {
     const char c = data[*pos];
     if (c == '%') {
@@ -2216,6 +2597,9 @@ bool nextCMapToken(const char *data, size_t length, size_t *pos, char *token,
 }
 
 void parseCMapBuffer(const char *data, size_t length, PdfFontMap &map) {
+  if (data == nullptr) {
+    return;
+  }
   enum class Mode : uint8_t { None, BfChar, BfRange };
   Mode mode = Mode::None;
   uint8_t rangeState = 0;
@@ -2425,20 +2809,21 @@ bool loadCMapForFont(File &file, uint32_t size, PdfFontMap &map) {
 
 void addFontResource(const char *resource, uint32_t object,
                      uint16_t generation) {
-  if (resource == nullptr || resource[0] == '\0' || object == 0) {
+  if (pdfCache == nullptr || resource == nullptr || resource[0] == '\0' ||
+      object == 0) {
     return;
   }
-  for (uint8_t i = 0; i < pdfCache.fontMapCount; i++) {
-    PdfFontMap &map = pdfCache.fontMaps[i];
+  for (uint8_t i = 0; i < pdfCache->fontMapCount; i++) {
+    PdfFontMap &map = pdfCache->fontMaps[i];
     if (strcmp(map.resource, resource) == 0 && map.fontObject == object &&
         map.fontGeneration == generation) {
       return;
     }
   }
-  if (pdfCache.fontMapCount >= kMaxPdfFontMaps) {
+  if (pdfCache->fontMapCount >= kMaxPdfFontMaps) {
     return;
   }
-  PdfFontMap &map = pdfCache.fontMaps[pdfCache.fontMapCount++];
+  PdfFontMap &map = pdfCache->fontMaps[pdfCache->fontMapCount++];
   copyText(map.resource, sizeof(map.resource), resource);
   map.fontObject = object;
   map.fontGeneration = generation;
@@ -2453,36 +2838,57 @@ bool isPdf(File &file) {
 }
 
 bool cacheMatches(const char *providerId, const char *path, uint32_t size) {
-  return (pdfCache.valid || pdfCache.indexing) && pdfCache.size == size &&
-         strcmp(pdfCache.providerId, providerId != nullptr ? providerId : "") == 0 &&
-         strcmp(pdfCache.path, path != nullptr ? path : "") == 0;
+  return pdfCache != nullptr &&
+         (pdfCache->valid || pdfCache->indexing || pdfCache->scanComplete ||
+          pdfCache->failure != PdfResult::Ok) &&
+         pdfCache->size == size &&
+         strcmp(pdfCache->providerId, providerId != nullptr ? providerId : "") == 0 &&
+         strcmp(pdfCache->path, path != nullptr ? path : "") == 0;
 }
 
-void beginPdfIndex(const char *providerId, const char *path, uint32_t size) {
-  resetPdfCache();
-  pdfCache.indexing = true;
-  pdfCache.size = size;
-  pdfCache.startedAt = inkPdfMicros();
-  copyText(pdfCache.providerId, sizeof(pdfCache.providerId), providerId);
-  copyText(pdfCache.path, sizeof(pdfCache.path), path);
+bool beginPdfIndex(File &file, const char *providerId, const char *path,
+                   uint32_t size) {
+  if (!resetPdfCache()) {
+    return false;
+  }
+  pdfCache->indexing = true;
+  pdfCache->size = size;
+  pdfCache->startedAt = inkPdfMicros();
+  pdfCache->classicXref =
+      locateClassicXref(file, size, &pdfCache->xrefOffset);
+  copyText(pdfCache->providerId, sizeof(pdfCache->providerId), providerId);
+  copyText(pdfCache->path, sizeof(pdfCache->path), path);
+  return true;
 }
 
 bool cacheReadyForPath(const char *providerId, const char *path) {
-  return pdfCache.valid &&
-         strcmp(pdfCache.providerId, providerId != nullptr ? providerId : "") == 0 &&
-         strcmp(pdfCache.path, path != nullptr ? path : "") == 0;
+  return pdfCache != nullptr && pdfCache->valid &&
+         strcmp(pdfCache->providerId, providerId != nullptr ? providerId : "") == 0 &&
+         strcmp(pdfCache->path, path != nullptr ? path : "") == 0;
+}
+
+bool cachePathMatches(const char *providerId, const char *path) {
+  return pdfCache != nullptr &&
+         strcmp(pdfCache->providerId, providerId != nullptr ? providerId : "") == 0 &&
+         strcmp(pdfCache->path, path != nullptr ? path : "") == 0;
 }
 
 uint8_t progressForPath(const char *providerId, const char *path) {
-  if ((!pdfCache.indexing && !pdfCache.valid) || pdfCache.size == 0 ||
-      strcmp(pdfCache.providerId, providerId != nullptr ? providerId : "") != 0 ||
-      strcmp(pdfCache.path, path != nullptr ? path : "") != 0) {
+  if (pdfCache == nullptr || pdfCache->size == 0 ||
+      strcmp(pdfCache->providerId, providerId != nullptr ? providerId : "") != 0 ||
+      strcmp(pdfCache->path, path != nullptr ? path : "") != 0) {
     return 0;
   }
-  if (pdfCache.valid) {
+  if (pdfCache->failure != PdfResult::Ok) {
     return 100;
   }
-  const uint32_t percent = (pdfCache.searchFrom * 100ULL) / pdfCache.size;
+  if (pdfCache->valid) {
+    return 100;
+  }
+  if (!pdfCache->indexing) {
+    return 0;
+  }
+  const uint32_t percent = (pdfCache->searchFrom * 100ULL) / pdfCache->size;
   return percent > 99U ? 99U : static_cast<uint8_t>(percent);
 }
 
@@ -2497,12 +2903,27 @@ PdfResult buildPdfIndex(const char *providerId, const char *path,
   }
 
   const uint32_t size = file.size();
-  if (pdfCache.valid && cacheMatches(providerId, path, size)) {
+  if (pdfCache != nullptr && cacheMatches(providerId, path, size) &&
+      pdfCache->failure != PdfResult::Ok) {
+    return pdfCache->failure;
+  }
+  if (pdfCache != nullptr && pdfCache->valid &&
+      cacheMatches(providerId, path, size)) {
     return PdfResult::Ok;
   }
 
-  if (!pdfCache.indexing || !cacheMatches(providerId, path, size)) {
-    beginPdfIndex(providerId, path, size);
+  if (pdfCache == nullptr || !pdfCache->indexing ||
+      !cacheMatches(providerId, path, size)) {
+    if (!beginPdfIndex(file, providerId, path, size)) {
+      return PdfResult::Memory;
+    }
+  }
+
+  if (pdfCache->screenCount > pdfCache->requestedScreen) {
+    detectRepeatedBoundaries();
+    pdfCache->valid = true;
+    pdfCache->indexing = false;
+    return PdfResult::Ok;
   }
 
   if (budgetUs == 0) {
@@ -2510,15 +2931,15 @@ PdfResult buildPdfIndex(const char *providerId, const char *path,
   }
 
   const uint32_t budgetStartedAt = inkPdfMicros();
-  while (pdfCache.searchFrom < size) {
+  while (pdfCache->searchFrom < size) {
     uint32_t streamOffset = 0;
-    if (!findPattern(file, pdfCache.searchFrom, size, "stream", &streamOffset)) {
+    if (!findPattern(file, pdfCache->searchFrom, size, "stream", &streamOffset)) {
       break;
     }
 
     uint32_t streamStart = 0;
     if (!isStreamKeyword(file, streamOffset, size, &streamStart)) {
-      pdfCache.searchFrom = streamOffset < size ? streamOffset + 1U : size;
+      pdfCache->searchFrom = streamOffset < size ? streamOffset + 1U : size;
       continue;
     }
 
@@ -2572,7 +2993,7 @@ PdfResult buildPdfIndex(const char *providerId, const char *path,
     inkPdfFree(dict);
 
     if (!image && supportedFilter && likelyContent) {
-      pdfCache.candidates++;
+      pdfCache->candidates++;
       PdfStreamInfo info;
       info.start = streamStart;
       info.end = streamEnd;
@@ -2582,24 +3003,24 @@ PdfResult buildPdfIndex(const char *providerId, const char *path,
       const uint32_t decodeStartedAt = inkPdfMicros();
       const PdfResult countResult = parseStream(file, info, counter);
       const uint32_t decodeUs = static_cast<uint32_t>(inkPdfMicros() - decodeStartedAt);
-      pdfCache.totalDecodeUs += decodeUs;
+      pdfCache->totalDecodeUs += decodeUs;
       counter.finish();
       if (countResult == PdfResult::Memory) {
         return countResult;
       }
       if (countResult == PdfResult::Ok && counter.anyText() &&
           counter.count() > 0) {
-        pdfCache.decoded++;
+        pdfCache->decoded++;
         counter.applyTo(info);
-        info.screenStart = pdfCache.screenCount;
+        info.screenStart = pdfCache->screenCount;
         const uint32_t screens =
             (static_cast<uint32_t>(info.lineCount) + kTextRows - 1U) /
             kTextRows;
-        if (pdfCache.streamCount < kMaxPdfStreams) {
-          pdfCache.streams[pdfCache.streamCount++] = info;
-          pdfCache.screenCount += screens > 0 ? screens : 1U;
+        if (pdfCache->streamCount < kMaxPdfStreams) {
+          pdfCache->streams[pdfCache->streamCount++] = info;
+          pdfCache->screenCount += screens > 0 ? screens : 1U;
         } else {
-          pdfCache.truncated = true;
+          pdfCache->truncated = true;
         }
       } else if (!hasFilter) {
         PdfLineCountSink rawCounter;
@@ -2609,35 +3030,42 @@ PdfResult buildPdfIndex(const char *providerId, const char *path,
         if (rawResult == PdfResult::Ok && rawCounter.anyText() &&
             rawCounter.count() > 0) {
           rawCounter.applyTo(info);
-          info.screenStart = pdfCache.screenCount;
+          info.screenStart = pdfCache->screenCount;
           const uint32_t screens =
               (static_cast<uint32_t>(info.lineCount) + kTextRows - 1U) /
               kTextRows;
-          if (pdfCache.streamCount < kMaxPdfStreams) {
-            pdfCache.streams[pdfCache.streamCount++] = info;
-            pdfCache.screenCount += screens > 0 ? screens : 1U;
+          if (pdfCache->streamCount < kMaxPdfStreams) {
+            pdfCache->streams[pdfCache->streamCount++] = info;
+            pdfCache->screenCount += screens > 0 ? screens : 1U;
           } else {
-            pdfCache.truncated = true;
+            pdfCache->truncated = true;
           }
         }
       } else {
         // Ignore malformed candidate streams; other streams may still carry text.
         if (countResult == PdfResult::Ok) {
-          pdfCache.noText++;
+          pdfCache->noText++;
         } else {
-          pdfCache.decodeFailed++;
+          pdfCache->decodeFailed++;
         }
       }
     }
 
-    pdfCache.searchFrom = streamEnd;
+    pdfCache->searchFrom = streamEnd;
     uint32_t endstream = 0;
-    if (findPattern(file, pdfCache.searchFrom, size, "endstream", &endstream)) {
-      pdfCache.searchFrom =
+    if (findPattern(file, pdfCache->searchFrom, size, "endstream", &endstream)) {
+      pdfCache->searchFrom =
           endstream <= UINT32_MAX - 9U ? endstream + 9U : size;
     } else {
-      pdfCache.searchFrom =
-          pdfCache.searchFrom < size ? pdfCache.searchFrom + 1U : size;
+      pdfCache->searchFrom =
+          pdfCache->searchFrom < size ? pdfCache->searchFrom + 1U : size;
+    }
+
+    if (pdfCache->screenCount > pdfCache->requestedScreen) {
+      detectRepeatedBoundaries();
+      pdfCache->valid = true;
+      pdfCache->indexing = false;
+      return PdfResult::Ok;
     }
 
     if (static_cast<uint32_t>(inkPdfMicros() - budgetStartedAt) > budgetUs) {
@@ -2646,21 +3074,23 @@ PdfResult buildPdfIndex(const char *providerId, const char *path,
   }
 
   detectRepeatedBoundaries();
-  pdfCache.valid = true;
-  pdfCache.indexing = false;
+  pdfCache->valid = true;
+  pdfCache->indexing = false;
+  pdfCache->scanComplete = true;
   return PdfResult::Ok;
 }
 
 const PdfStreamInfo *streamForScreen(uint32_t screen, uint16_t *outIndex,
                                      uint16_t *outSkipLines) {
-  if (!pdfCache.valid || pdfCache.streamCount == 0) {
+  if (pdfCache == nullptr || !pdfCache->valid ||
+      pdfCache->streamCount == 0) {
     return nullptr;
   }
-  if (screen >= pdfCache.screenCount) {
-    screen = pdfCache.screenCount - 1;
+  if (screen >= pdfCache->screenCount) {
+    screen = pdfCache->screenCount - 1;
   }
-  for (uint16_t i = 0; i < pdfCache.streamCount; i++) {
-    const PdfStreamInfo &stream = pdfCache.streams[i];
+  for (uint16_t i = 0; i < pdfCache->streamCount; i++) {
+    const PdfStreamInfo &stream = pdfCache->streams[i];
     const uint32_t screens =
         (static_cast<uint32_t>(stream.lineCount) + kTextRows - 1U) / kTextRows;
     if (screen >= stream.screenStart && screen < stream.screenStart + screens) {
@@ -2678,15 +3108,18 @@ const PdfStreamInfo *streamForScreen(uint32_t screen, uint16_t *outIndex,
 }
 
 PdfResult loadStreamText(File &file, uint16_t streamIndex, PdfPageText &text) {
-  if (!pdfCache.valid || streamIndex >= pdfCache.streamCount) {
+  if (pdfCache == nullptr || !pdfCache->valid ||
+      streamIndex >= pdfCache->streamCount) {
     return PdfResult::Format;
   }
-  const PdfResult result = parseStream(file, pdfCache.streams[streamIndex], text);
+  const PdfResult result = parseStream(file, pdfCache->streams[streamIndex], text);
   text.finish();
   return result;
 }
 
 } // namespace
+
+void inkPdfClose() { releasePdfCache(); }
 
 InkPdfResult inkPdfOpen(const char *providerId, const char *path,
                         uint32_t *outSize) {
@@ -2702,15 +3135,24 @@ InkPdfResult inkPdfOpen(const char *providerId, const char *path,
   if (outSize != nullptr) {
     *outSize = size;
   }
-  if (!pdfCache.valid || !cacheMatches(providerId, path, size)) {
-    beginPdfIndex(providerId, path, size);
+  if (!cacheMatches(providerId, path, size)) {
+    if (!beginPdfIndex(file, providerId, path, size)) {
+      return InkPdfResult::Memory;
+    }
   }
   return InkPdfResult::Ok;
 }
 
 InkPdfResult inkPdfContinueIndex(const char *providerId, const char *path,
                                  uint32_t budgetUs) {
-  return buildPdfIndex(providerId, path, budgetUs);
+  const InkPdfResult result = buildPdfIndex(providerId, path, budgetUs);
+  if (pdfCache != nullptr && result != InkPdfResult::Ok &&
+      result != InkPdfResult::Done) {
+    pdfCache->failure = result;
+    pdfCache->valid = false;
+    pdfCache->indexing = false;
+  }
+  return result;
 }
 
 bool inkPdfReady(const char *providerId, const char *path) {
@@ -2718,9 +3160,33 @@ bool inkPdfReady(const char *providerId, const char *path) {
 }
 
 bool inkPdfLoading(const char *providerId, const char *path) {
-  return pdfCache.indexing &&
-         strcmp(pdfCache.providerId, providerId != nullptr ? providerId : "") == 0 &&
-         strcmp(pdfCache.path, path != nullptr ? path : "") == 0;
+  return pdfCache != nullptr && pdfCache->indexing &&
+         strcmp(pdfCache->providerId, providerId != nullptr ? providerId : "") == 0 &&
+         strcmp(pdfCache->path, path != nullptr ? path : "") == 0;
+}
+
+bool inkPdfIndexComplete(const char *providerId, const char *path) {
+  return cachePathMatches(providerId, path) && pdfCache->scanComplete;
+}
+
+bool inkPdfRequestScreen(const char *providerId, const char *path,
+                         uint32_t screen) {
+  if (!cachePathMatches(providerId, path)) {
+    return false;
+  }
+  if (pdfCache->failure != PdfResult::Ok) {
+    return false;
+  }
+  if (screen < pdfCache->screenCount) {
+    return true;
+  }
+  if (pdfCache->scanComplete) {
+    return false;
+  }
+  pdfCache->requestedScreen = screen;
+  pdfCache->valid = false;
+  pdfCache->indexing = true;
+  return true;
 }
 
 uint8_t inkPdfProgress(const char *providerId, const char *path) {
@@ -2728,10 +3194,10 @@ uint8_t inkPdfProgress(const char *providerId, const char *path) {
 }
 
 uint32_t inkPdfScreenCount(const char *providerId, const char *path) {
-  if (!cacheReadyForPath(providerId, path)) {
+  if (!cachePathMatches(providerId, path)) {
     return 0;
   }
-  return pdfCache.screenCount;
+  return pdfCache->screenCount;
 }
 
 InkPdfResult inkPdfExtractScreenText(const char *providerId, const char *path,
@@ -2754,6 +3220,12 @@ InkPdfResult inkPdfExtractScreenText(const char *providerId, const char *path,
   if (stream == nullptr) {
     return InkPdfResult::Format;
   }
+  // Do not retain cache-backed state across user callbacks, which may close
+  // the viewer. The decoded page itself has an independent lifetime.
+  const uint16_t streamLineCount = stream->lineCount;
+  const bool suppressFirst = stream->suppressFirst;
+  const bool suppressLast = stream->suppressLast;
+  const bool hasNextStream = streamIndex + 1 < pdfCache->streamCount;
 
   PdfPageText *current =
       static_cast<PdfPageText *>(inkPdfMalloc(sizeof(PdfPageText)));
@@ -2772,14 +3244,14 @@ InkPdfResult inkPdfExtractScreenText(const char *providerId, const char *path,
   }
 
   const bool firstScreenInStream = skipLines == 0;
-  const bool lastScreenInStream = skipLines + kTextRows >= stream->lineCount;
+  const bool lastScreenInStream = skipLines + kTextRows >= streamLineCount;
   if (outInfo != nullptr) {
     outInfo->streamIndex = streamIndex;
     outInfo->skipLines = skipLines;
     outInfo->lineCount = current->count();
     outInfo->firstScreenInStream = firstScreenInStream;
     outInfo->lastScreenInStream = lastScreenInStream;
-    outInfo->hasNextStream = streamIndex + 1 < pdfCache.streamCount;
+    outInfo->hasNextStream = hasNextStream;
     outInfo->decodeUs = decodeUs;
   }
 
@@ -2791,8 +3263,7 @@ InkPdfResult inkPdfExtractScreenText(const char *providerId, const char *path,
       line.text = current->line(i);
       line.firstInStream = first;
       line.lastInStream = last;
-      line.suppress = (first && stream->suppressFirst) ||
-                      (last && stream->suppressLast);
+      line.suppress = (first && suppressFirst) || (last && suppressLast);
       handler(line, context);
     }
   }
