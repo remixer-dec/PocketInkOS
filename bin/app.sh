@@ -244,10 +244,16 @@ if [[ "$EXTENDED" != "0" ]]; then
 else
   log "Extended edition disabled; set ENABLE_EXTENDED=1 to include it"
 fi
+# Native stack for PocketInkJS scripts in KB; empty keeps the source default.
+if [[ ! "${POCKETINKJS_STACK_KB:-}" =~ ^[0-9]*$ ]]; then
+  printf 'POCKETINKJS_STACK_KB must be a number, got %q\n' "$POCKETINKJS_STACK_KB" >&2
+  exit 1
+fi
+JS_FLAGS="${POCKETINKJS_STACK_KB:+-DPOCKETINKJS_STACK_KB=$POCKETINKJS_STACK_KB}"
 if [[ "$NETWORK_APPS" != "0" ]]; then
-  COMPILE_ARGS+=(--build-property "build.extra_flags=-DENABLE_NETWORK_APPS=1 -DENABLE_TTS=$TTS_APPS -DENABLE_EXTENDED=$EXTENDED $TTS_FLAGS")
+  COMPILE_ARGS+=(--build-property "build.extra_flags=-DENABLE_NETWORK_APPS=1 -DENABLE_TTS=$TTS_APPS -DENABLE_EXTENDED=$EXTENDED $TTS_FLAGS $JS_FLAGS")
 else
-  COMPILE_ARGS+=(--build-property "build.extra_flags=-DENABLE_NETWORK_APPS=0 -DENABLE_TTS=$TTS_APPS -DENABLE_EXTENDED=$EXTENDED $TTS_FLAGS")
+  COMPILE_ARGS+=(--build-property "build.extra_flags=-DENABLE_NETWORK_APPS=0 -DENABLE_TTS=$TTS_APPS -DENABLE_EXTENDED=$EXTENDED $TTS_FLAGS $JS_FLAGS")
 fi
 
 # NODEBUG=1: size-optimized release build. Strips symbols, enables LTO + section

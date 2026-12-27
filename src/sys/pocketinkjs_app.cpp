@@ -55,25 +55,113 @@ extern AppDisplay display;
 
 namespace {
 
+// ---- Configuration ---------------------------------------------------------
+// Every tunable limit of the PocketInkJS adapter lives in this block. Capacities
+// of text buffers include the terminating NUL.
+
+// VM memory (PSRAM).
 constexpr size_t kPocketInkJSMinWorkspaceBytes = 160U * 1024U;
 constexpr size_t kPocketInkJSPsramReserveBytes = 512U * 1024U;
+constexpr size_t kPocketInkJSPsramReserveDivisor = 4; // Reserve 1/N of free PSRAM.
 constexpr size_t kPocketInkJSAllocationHeadroomBytes = 32U * 1024U;
+
+// VM execution; these override the defaults in PocketInkJS::Options.
+constexpr uint16_t kPocketInkJSMaxBindings = 512;
+constexpr uint16_t kPocketInkJSMaxNatives = 112;
+constexpr uint16_t kPocketInkJSMaxHostRoots = 64;
+constexpr uint8_t kPocketInkJSMaxCallArguments = 16;
+constexpr uint32_t kPocketInkJSMaxSteps = 160000;
+constexpr uint32_t kPocketInkJSMaxGarbageBytes = 64U * 1024U; // Between GCs.
+constexpr uint16_t kPocketInkJSMaxSkipSpans = 256; // 12 bytes of PSRAM each.
+
+// Script sources and modules.
 constexpr size_t kPocketInkJSMaxSourceBytes = 96U * 1024U;
-constexpr size_t kPocketInkJSMaxHttpBytes = 64U * 1024U;
+constexpr uint8_t kPocketInkJSMaxModules = 16;
+constexpr uint32_t kPocketInkJSMaxModuleSourceBytes = 32U * 1024U;
+constexpr uint32_t kPocketInkJSMaxImportedSourceBytes = 48U * 1024U;
 constexpr size_t kPocketInkJSModulePathCapacity = 256;
-constexpr char kPocketInkJSSystemModulePrefix[] = "/@pocketink/";
-constexpr uint32_t kPocketInkJSHttpTimeoutMs = 8000;
-constexpr uint8_t kPocketInkJSMaxTimers = 16;
-constexpr size_t kPocketInkJSJobsPerUpdate = 32;
-constexpr uint8_t kPocketInkJSFetchQueueDepth = 3;
-constexpr uint32_t kPocketInkJSWorkerStackBytes = 7168;
-constexpr uint32_t kPocketInkJSExecutorStackBytes = 40U * 1024U;
-constexpr UBaseType_t kPocketInkJSWorkerPriority = 1;
-constexpr BaseType_t kPocketInkJSWorkerCore = 0;
+
+// Tasks.
+// Bounds script recursion: about 2.5 KB per call, 5.3 KB through a loop and an
+// `if` (host build). Internal RAM, taken while a script runs. Build with
+// -DPOCKETINKJS_STACK_KB=64 for deeper scripts.
+#ifndef POCKETINKJS_STACK_KB
+#define POCKETINKJS_STACK_KB 40
+#endif
+constexpr uint32_t kPocketInkJSExecutorStackBytes =
+    POCKETINKJS_STACK_KB * 1024U;
+// Kept free of script recursion for task entry and native calls such as TLS.
+constexpr uint32_t kPocketInkJSNativeStackReserveBytes = 10U * 1024U;
+static_assert(kPocketInkJSExecutorStackBytes >=
+                  2U * kPocketInkJSNativeStackReserveBytes,
+              "POCKETINKJS_STACK_KB leaves too little stack for scripts");
+constexpr uint32_t kPocketInkJSNativeStackBudgetBytes =
+    kPocketInkJSExecutorStackBytes - kPocketInkJSNativeStackReserveBytes;
+// A backstop that grows with the stack; the byte budget normally ends first.
+constexpr uint8_t kPocketInkJSMaxCallDepth =
+    kPocketInkJSNativeStackBudgetBytes / 1280U < 255U
+        ? kPocketInkJSNativeStackBudgetBytes / 1280U
+        : 255U;
 constexpr UBaseType_t kPocketInkJSExecutorPriority = 1;
 constexpr BaseType_t kPocketInkJSExecutorCore = 1;
+constexpr uint32_t kPocketInkJSWorkerStackBytes = 7168;
+constexpr UBaseType_t kPocketInkJSWorkerPriority = 1;
+constexpr BaseType_t kPocketInkJSWorkerCore = 0;
+
+// Timers and promise jobs.
+constexpr uint8_t kPocketInkJSMaxTimers = 16;
+constexpr size_t kPocketInkJSJobsPerUpdate = 32;
+
+// Outbound HTTP.
+constexpr uint8_t kPocketInkJSFetchQueueDepth = 3;
+constexpr size_t kPocketInkJSMaxHttpBytes = 64U * 1024U;
+constexpr uint32_t kPocketInkJSHttpTimeoutMs = 8000;
+constexpr uint32_t kPocketInkJSMinFetchTimeoutMs = 100;
+constexpr uint32_t kPocketInkJSMaxFetchTimeoutMs = 30000;
+// Outlasts the longest fetch so await sees its result rather than giving up.
+constexpr uint32_t kPocketInkJSAwaitTimeoutMs =
+    kPocketInkJSMaxFetchTimeoutMs + 1000U;
+constexpr size_t kPocketInkJSUrlCapacity = 512;
+constexpr uint8_t kPocketInkJSMaxFetchHeaders = 6;
+constexpr size_t kPocketInkJSFetchHeaderNameCapacity = 48;
+constexpr size_t kPocketInkJSFetchHeaderValueCapacity = 160;
+
+// Hosted HTTP server.
+constexpr uint8_t kPocketInkJSMaxHttpRoutes = 12;
+constexpr uint8_t kPocketInkJSHttpRequestsPerUpdate = 4;
+constexpr size_t kPocketInkJSMaxHttpResponseBytes = 64U * 1024U;
+constexpr size_t kPocketInkJSHttpRoutePathCapacity = 192;
+constexpr size_t kPocketInkJSHttpCredentialCapacity = 96;
+constexpr size_t kPocketInkJSHttpContentTypeCapacity = 64;
+
+// Files.
+constexpr size_t kPocketInkJSPathCapacity = 288;
+constexpr size_t kPocketInkJSMaxFileReadBytes = 64U * 1024U;
+constexpr size_t kPocketInkJSMaxDirectoryEntries = 256;
+
+// Graphics.
+constexpr uint8_t kPocketInkJSMaxSpritesheets = 8;
+constexpr uint8_t kPocketInkJSMaxPreparedSprites = 96;
+constexpr uint8_t kPocketInkJSMaxLayers = 8;
+constexpr uint8_t kPocketInkJSMaxImageCacheEntries = 32;
+
+// Input, audio, and text.
+constexpr size_t kPocketInkJSMaxKeyboardCharacters = 255;
+constexpr uint32_t kPocketInkJSMaxAudioCaptureMs = 60000;
+constexpr size_t kPocketInkJSButtonLabelCapacity = 96;
+constexpr size_t kPocketInkJSSelectLabelCapacity = 64;
+constexpr size_t kPocketInkJSConfigKeyCapacity = 64;
+constexpr size_t kPocketInkJSLogValueCapacity = 160;
 constexpr size_t kIdCapacity = 20;
 constexpr size_t kStatusCapacity = 96;
+
+// A timer retains its callback and arguments; a route retains its handler.
+static_assert(kPocketInkJSMaxTimers * 2U + kPocketInkJSMaxHttpRoutes <
+                  kPocketInkJSMaxHostRoots,
+              "raise kPocketInkJSMaxHostRoots with the timer or route limits");
+// ---- End configuration -----------------------------------------------------
+
+constexpr char kPocketInkJSSystemModulePrefix[] = "/@pocketink/";
 
 struct PocketInkJSSystemModule {
   const char *name;
@@ -266,11 +354,8 @@ bool readPocketInkJSModule(const char *path, char *output,
 
 ImageRenderCachePool PocketInkJSImageCache;
 
-constexpr uint8_t kPreparedSheetLimit = 8;
-constexpr uint8_t kPreparedSpriteLimit = 96;
-constexpr uint8_t kLayerLimit = 8;
+// One slot per combination of the four flip/rotate flag bits; not tunable.
 constexpr uint8_t kSpriteTransformCount = 16;
-constexpr size_t kPreparedPathCapacity = 288;
 
 struct SpritesheetLayout {
   uint16_t frameWidth = 0;
@@ -290,7 +375,7 @@ struct SpritesheetLayout {
 struct PreparedSheet {
   ImageRenderCache bitmap;
   SpritesheetLayout layout;
-  char path[kPreparedPathCapacity] = {};
+  char path[kPocketInkJSPathCapacity] = {};
 };
 
 struct PreparedSprite {
@@ -304,9 +389,9 @@ struct PreparedLayer {
 };
 
 struct PreparedGraphicsState {
-  PreparedSprite sprites[kPreparedSpriteLimit];
-  PreparedSheet sheets[kPreparedSheetLimit];
-  PreparedLayer layers[kLayerLimit];
+  PreparedSprite sprites[kPocketInkJSMaxPreparedSprites];
+  PreparedSheet sheets[kPocketInkJSMaxSpritesheets];
+  PreparedLayer layers[kPocketInkJSMaxLayers];
   uint8_t spriteCount = 0;
   uint8_t sheetCount = 0;
   uint8_t layerCount = 0;
@@ -380,29 +465,30 @@ enum PocketInkJSTouchCallback : uint8_t {
 };
 
 struct FetchHeader {
-  char name[48] = {};
-  char value[160] = {};
+  char name[kPocketInkJSFetchHeaderNameCapacity] = {};
+  char value[kPocketInkJSFetchHeaderValueCapacity] = {};
+};
+
+struct FetchCompletion {
+  PocketInkJS::RootHandle promise = PocketInkJS::kInvalidRoot;
+  char url[kPocketInkJSUrlCapacity] = {};
+  uint8_t *body = nullptr;
+  size_t bodyBytes = 0;
+  int statusCode = 0;
+  PocketInkJS::ErrorCode error = {};
 };
 
 struct FetchRequest {
-  PocketInkJS::RootHandle promise = PocketInkJS::kInvalidRoot;
-  char url[512] = {};
+  // Allocated up front, so a finished request can always report its result.
+  FetchCompletion *completion = nullptr;
+  char url[kPocketInkJSUrlCapacity] = {};
   char method[12] = "GET";
   uint8_t *body = nullptr;
   size_t bodyBytes = 0;
   size_t maxBytes = kPocketInkJSMaxHttpBytes;
   uint32_t timeoutMs = kPocketInkJSHttpTimeoutMs;
-  FetchHeader headers[6] = {};
+  FetchHeader headers[kPocketInkJSMaxFetchHeaders] = {};
   uint8_t headerCount = 0;
-};
-
-struct FetchCompletion {
-  PocketInkJS::RootHandle promise = PocketInkJS::kInvalidRoot;
-  char url[512] = {};
-  uint8_t *body = nullptr;
-  size_t bodyBytes = 0;
-  int statusCode = 0;
-  PocketInkJS::ErrorCode error = {};
 };
 
 struct AsyncState {
@@ -426,17 +512,19 @@ struct TimerState {
   uint32_t nextId = 1;
 };
 
-constexpr uint8_t kPocketInkJSHttpRouteLimit = 12;
+static_assert(kPocketInkJSHttpRoutePathCapacity <=
+                  sizeof(AppApiHttpRequest::path),
+              "routes longer than a request path can never match");
 
 struct HostedHttpRoute {
   PocketInkJS::RootHandle callback = PocketInkJS::kInvalidRoot;
   AppApiHttpMethod method = AppApiHttpMethod::Get;
-  char path[192] = {};
+  char path[kPocketInkJSHttpRoutePathCapacity] = {};
   bool active = false;
 };
 
 struct HostedHttpState {
-  HostedHttpRoute routes[kPocketInkJSHttpRouteLimit] = {};
+  HostedHttpRoute routes[kPocketInkJSMaxHttpRoutes] = {};
 };
 
 enum class PocketInkJSSystemModal : uint8_t {
@@ -670,10 +758,11 @@ void *allocatePocketInkJSWorkspace(size_t *allocatedBytes) {
   const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
   const size_t freeBytes = heap_caps_get_free_size(caps);
   const size_t largestBlock = heap_caps_get_largest_free_block(caps);
-  // Leave at least 512 KiB, or 25% on larger devices, for fetch bodies,
-  // component state, TLS, and other active services.
-  const size_t reserve = freeBytes / 4U > kPocketInkJSPsramReserveBytes
-                             ? freeBytes / 4U
+  // Leave a fixed minimum, or a share of free PSRAM on larger devices, for
+  // fetch bodies, component state, TLS, and other active services.
+  const size_t share = freeBytes / kPocketInkJSPsramReserveDivisor;
+  const size_t reserve = share > kPocketInkJSPsramReserveBytes
+                             ? share
                              : kPocketInkJSPsramReserveBytes;
   const size_t freeBudget = freeBytes > reserve ? freeBytes - reserve : 0;
   const size_t blockBudget =
@@ -696,14 +785,6 @@ void *allocatePocketInkJSWorkspace(size_t *allocatedBytes) {
   return nullptr;
 }
 
-void releaseFetchRequest(FetchRequest *request) {
-  if (request == nullptr)
-    return;
-  if (request->body != nullptr)
-    heap_caps_free(request->body);
-  heap_caps_free(request);
-}
-
 void releaseFetchCompletion(FetchCompletion *completion) {
   if (completion == nullptr)
     return;
@@ -712,27 +793,81 @@ void releaseFetchCompletion(FetchCompletion *completion) {
   heap_caps_free(completion);
 }
 
-FetchCompletion *performFetch(FetchRequest *request,
-                              const std::atomic<bool> &stopping) {
-  FetchCompletion *completion = static_cast<FetchCompletion *>(
-      allocatePsram(sizeof(FetchCompletion)));
-  if (completion == nullptr)
-    return nullptr;
-  new (completion) FetchCompletion();
-  completion->promise = request->promise;
+void releaseFetchRequest(FetchRequest *request) {
+  if (request == nullptr)
+    return;
+  releaseFetchCompletion(request->completion);
+  if (request->body != nullptr)
+    heap_caps_free(request->body);
+  heap_caps_free(request);
+}
+
+#if ENABLE_NETWORK_APPS
+// Reads a whole response body into PSRAM and returns the script error code, or
+// zero. A body that is too large, late, or cut short is never returned; the
+// caller frees *body either way. Requires useHTTP10(), because the raw stream
+// would otherwise carry chunk headers.
+PocketInkJS::ErrorCode readHttpBody(HTTPClient &http, size_t maxBytes,
+                                    uint32_t timeoutMs,
+                                    const std::atomic<bool> *stopping,
+                                    uint8_t **body, size_t *bodyBytes) {
+  const int expected = http.getSize(); // Negative: ends when the peer closes.
+  if (expected == 0)
+    return {};
+  if (expected > 0 && static_cast<size_t>(expected) > maxBytes)
+    return PocketInkJS::ErrorCode{195};
+  const size_t capacity =
+      expected > 0 ? static_cast<size_t>(expected) : maxBytes;
+  auto *stream = http.getStreamPtr(); // Null once closed and drained.
+  if (stream == nullptr)
+    return expected > 0 ? PocketInkJS::ErrorCode{197}
+                        : PocketInkJS::ErrorCode{};
+  *body = static_cast<uint8_t *>(allocatePsram(capacity));
+  if (*body == nullptr)
+    return PocketInkJS::ErrorCode{196};
+  const uint32_t startedAt = millis();
+  while (expected < 0 || *bodyBytes < capacity) {
+    const int available = stream->available();
+    if (available > 0) {
+      const size_t room = capacity - *bodyBytes;
+      if (room == 0)
+        return PocketInkJS::ErrorCode{195};
+      const size_t wanted =
+          static_cast<size_t>(available) < room ? available : room;
+      const int count = stream->read(*body + *bodyBytes, wanted);
+      if (count > 0) {
+        *bodyBytes += static_cast<size_t>(count);
+        continue;
+      }
+    } else if (!stream->connected() && stream->available() <= 0) {
+      return expected > 0 ? PocketInkJS::ErrorCode{197}
+                          : PocketInkJS::ErrorCode{};
+    }
+    if ((stopping != nullptr && stopping->load()) ||
+        millis() - startedAt >= timeoutMs)
+      return PocketInkJS::ErrorCode{197};
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+  return {};
+}
+#endif
+
+void performFetch(FetchRequest *request, const std::atomic<bool> &stopping) {
+  FetchCompletion *completion = request->completion;
   copyText(completion->url, sizeof(completion->url), request->url);
 #if ENABLE_NETWORK_APPS
   if (!wifiIsConnected()) {
     setFetchError(completion, PocketInkJS::ErrorCode{190});
-    return completion;
+    return;
   }
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
+  http.useHTTP10(true); // No chunked bodies; see readHttpBody().
   http.setTimeout(request->timeoutMs);
   if (!http.begin(client, request->url)) {
     setFetchError(completion, PocketInkJS::ErrorCode{193});
-    return completion;
+    return;
   }
   http.addHeader("User-Agent", "PocketInk-PocketInkJS/0.2");
   for (uint8_t i = 0; i < request->headerCount; i++)
@@ -745,53 +880,19 @@ FetchCompletion *performFetch(FetchRequest *request,
   if (code <= 0) {
     http.end();
     setFetchError(completion, PocketInkJS::ErrorCode{194});
-    return completion;
+    return;
   }
-  const int expected = http.getSize();
-  if (expected > 0 && static_cast<size_t>(expected) > request->maxBytes) {
-    http.end();
-    setFetchError(completion, PocketInkJS::ErrorCode{195});
-    return completion;
-  }
-  const size_t allocationBytes =
-      expected > 0 ? static_cast<size_t>(expected) : request->maxBytes;
-  if (allocationBytes > 0) {
-    completion->body = static_cast<uint8_t *>(allocatePsram(allocationBytes));
-    if (completion->body == nullptr) {
-      http.end();
-      setFetchError(completion, PocketInkJS::ErrorCode{196});
-      return completion;
-    }
-  }
-  auto *stream = http.getStreamPtr();
-  const uint32_t startedAt = millis();
-  while (!stopping.load() && completion->bodyBytes < allocationBytes) {
-    while (stream->available() > 0 &&
-           completion->bodyBytes < allocationBytes) {
-      const int byte = stream->read();
-      if (byte < 0)
-        break;
-      completion->body[completion->bodyBytes++] = static_cast<uint8_t>(byte);
-    }
-    if ((expected >= 0 &&
-         completion->bodyBytes >= static_cast<size_t>(expected)) ||
-        (!stream->connected() && stream->available() <= 0)) {
-      break;
-    }
-    if (millis() - startedAt >= request->timeoutMs)
-      break;
-    vTaskDelay(pdMS_TO_TICKS(1));
+  if (strcmp(request->method, "HEAD") != 0) {
+    setFetchError(completion,
+                  readHttpBody(http, request->maxBytes, request->timeoutMs,
+                               &stopping, &completion->body,
+                               &completion->bodyBytes));
   }
   http.end();
-  if (!stopping.load() && expected > 0 &&
-      completion->bodyBytes != static_cast<size_t>(expected)) {
-    setFetchError(completion, PocketInkJS::ErrorCode{197});
-  }
 #else
   (void)stopping;
   setFetchError(completion, PocketInkJS::ErrorCode{198});
 #endif
-  return completion;
 }
 
 void PocketInkJSWorker(void *context) {
@@ -802,13 +903,17 @@ void PocketInkJSWorker(void *context) {
       continue;
     if (request == nullptr)
       continue;
-    FetchCompletion *completion = performFetch(request, state->stopping);
+    performFetch(request, state->stopping);
+    FetchCompletion *completion = request->completion;
+    request->completion = nullptr;
     releaseFetchRequest(request);
-    if (completion != nullptr &&
-        (state->stopping.load() ||
-         xQueueSend(state->completions, &completion, 0) != pdPASS)) {
+    // A busy script drains its results late, so wait for a free slot.
+    bool sent = false;
+    while (!sent && !state->stopping.load())
+      sent = xQueueSend(state->completions, &completion, pdMS_TO_TICKS(20)) ==
+             pdPASS;
+    if (!sent)
       releaseFetchCompletion(completion);
-    }
   }
   if (state != nullptr) {
     FetchRequest *request = nullptr;
@@ -895,7 +1000,8 @@ uint8_t toU8(double value) {
 PocketInkJS::Value nativeConsoleLog(PocketInkJS::Runtime &runtime,
                                const PocketInkJS::Value *args, size_t argc, void *) {
   if (PocketInkJSLogBuffer == nullptr) {
-    PocketInkJSLogBuffer = static_cast<char *>(allocatePsram(160));
+    PocketInkJSLogBuffer =
+        static_cast<char *>(allocatePsram(kPocketInkJSLogValueCapacity));
   }
   if (PocketInkJSLogBuffer == nullptr) {
     PocketInkJSLogWrite("[PocketInkJS] [log buffer unavailable]\n");
@@ -903,7 +1009,8 @@ PocketInkJS::Value nativeConsoleLog(PocketInkJS::Runtime &runtime,
   }
   PocketInkJSLogWrite("[PocketInkJS]");
   for (size_t i = 0; i < argc; i++) {
-    runtime.format(args[i], PocketInkJSLogBuffer, 160);
+    runtime.format(args[i], PocketInkJSLogBuffer,
+                   kPocketInkJSLogValueCapacity);
     PocketInkJSLogWrite(" ");
     PocketInkJSLogWrite(PocketInkJSLogBuffer);
   }
@@ -1188,7 +1295,7 @@ PocketInkJS::Value nativeUiDefineSpritesheet(PocketInkJS::Runtime &runtime,
   if (graphics == nullptr) {
     return runtime.fail("no PSRAM for prepared sprites");
   }
-  if (graphics->sheetCount >= kPreparedSheetLimit) {
+  if (graphics->sheetCount >= kPocketInkJSMaxSpritesheets) {
     return runtime.fail("too many prepared spritesheets");
   }
   PreparedSheet &prepared = graphics->sheets[graphics->sheetCount];
@@ -1260,7 +1367,7 @@ PocketInkJS::Value nativeUiPrepareSprite(PocketInkJS::Runtime &runtime,
                       sheetIndex)) {
     return runtime.fail("prepareSprite requires a path-bound spritesheet");
   }
-  if (graphics->spriteCount >= kPreparedSpriteLimit) {
+  if (graphics->spriteCount >= kPocketInkJSMaxPreparedSprites) {
     return runtime.fail("too many prepared sprites");
   }
   const double rowNumber = runtime.toNumber(args[1]);
@@ -1385,7 +1492,7 @@ PocketInkJS::Value nativeUiCreateLayer(PocketInkJS::Runtime &runtime,
   if (graphics == nullptr) {
     return runtime.fail("no PSRAM for layer");
   }
-  if (graphics->layerCount >= kLayerLimit) {
+  if (graphics->layerCount >= kPocketInkJSMaxLayers) {
     return runtime.fail("too many layers");
   }
   PreparedLayer &layer = graphics->layers[graphics->layerCount];
@@ -1574,7 +1681,8 @@ bool imageOptions(PocketInkJS::Runtime &runtime, PocketInkJS::Value options, int
       } else if (cacheType != PocketInkJS::ValueType::Undefined) {
         const double count = runtime.toNumber(cacheValue);
         if (!runtime.isNumber(cacheValue) || !std::isfinite(count) ||
-            count < 0 || count > 32 || std::floor(count) != count) {
+            count < 0 || count > kPocketInkJSMaxImageCacheEntries ||
+                std::floor(count) != count) {
           return false;
         }
         *cacheEntries = static_cast<uint8_t>(count);
@@ -1665,7 +1773,7 @@ PocketInkJS::Value nativeUiImagePath(PocketInkJS::Runtime &runtime,
   if (PocketInkJSDrawTarget == nullptr) {
     return runtime.boolean(false);
   }
-  char path[288];
+  char path[kPocketInkJSPathCapacity];
   if (!copyJsString(runtime, args[0], path, sizeof(path))) {
     return runtime.fail("image path is too long");
   }
@@ -1759,7 +1867,7 @@ PocketInkJS::Value nativeUiVectorPath(PocketInkJS::Runtime &runtime,
   if (PocketInkJSDrawTarget == nullptr) {
     return runtime.boolean(false);
   }
-  char path[288];
+  char path[kPocketInkJSPathCapacity];
   if (!copyJsString(runtime, args[0], path, sizeof(path))) {
     return runtime.fail("vector path is too long");
   }
@@ -1854,8 +1962,7 @@ bool appendPocketInkJSDirectoryEntry(const char *name, bool, uint32_t, void *raw
   if (context == nullptr || context->runtime == nullptr) {
     return false;
   }
-  constexpr size_t kMaxDirectoryEntries = 256;
-  if (context->count >= kMaxDirectoryEntries) {
+  if (context->count >= kPocketInkJSMaxDirectoryEntries) {
     context->truncated = true;
     return false;
   }
@@ -1873,7 +1980,7 @@ PocketInkJS::Value nativeFsReadFileSync(PocketInkJS::Runtime &runtime,
     return runtime.fail(
         "fs.readFileSync expects path and utf8, binary, or buffer encoding");
   }
-  char path[288];
+  char path[kPocketInkJSPathCapacity];
   if (!copyJsString(runtime, args[0], path, sizeof(path))) {
     return runtime.fail("file path is too long");
   }
@@ -1882,9 +1989,11 @@ PocketInkJS::Value nativeFsReadFileSync(PocketInkJS::Runtime &runtime,
       AppApiStatus::Error) {
     return runtime.fail("file read failed");
   }
-  constexpr size_t kMaxReadFileSyncBytes = 64U * 1024U;
-  if (fileSize > kMaxReadFileSyncBytes) {
-    return runtime.fail("fs.readFileSync is limited to 65536 bytes");
+  if (fileSize > kPocketInkJSMaxFileReadBytes) {
+    char message[64];
+    snprintf(message, sizeof(message), "fs.readFileSync is limited to %lu bytes",
+             static_cast<unsigned long>(kPocketInkJSMaxFileReadBytes));
+    return runtime.fail(message);
   }
   if (fileSize == 0) {
     return runtime.makeString("");
@@ -1910,7 +2019,7 @@ PocketInkJS::Value nativeFsReadFileSync(PocketInkJS::Runtime &runtime,
 PocketInkJS::Value nativeFsExistsSync(PocketInkJS::Runtime &runtime,
                                  const PocketInkJS::Value *args, size_t argc,
                                  void *) {
-  char path[288];
+  char path[kPocketInkJSPathCapacity];
   if (argc != 1 || !copyJsString(runtime, args[0], path, sizeof(path))) {
     return runtime.fail("fs.existsSync expects a file path");
   }
@@ -1921,7 +2030,7 @@ PocketInkJS::Value nativeFsExistsSync(PocketInkJS::Runtime &runtime,
 PocketInkJS::Value nativeFsStatSync(PocketInkJS::Runtime &runtime,
                                const PocketInkJS::Value *args, size_t argc,
                                void *) {
-  char path[288];
+  char path[kPocketInkJSPathCapacity];
   if (argc != 1 || !copyJsString(runtime, args[0], path, sizeof(path))) {
     return runtime.fail("fs.statSync expects a file path");
   }
@@ -1945,7 +2054,7 @@ PocketInkJS::Value nativeFsReaddirSync(PocketInkJS::Runtime &runtime,
     return runtime.fail(
         "fs.readdirSync expects path and optional string encoding");
   }
-  char path[288];
+  char path[kPocketInkJSPathCapacity];
   if (!copyJsString(runtime, args[0], path, sizeof(path))) {
     return runtime.fail("directory path is too long");
   }
@@ -1961,7 +2070,10 @@ PocketInkJS::Value nativeFsReaddirSync(PocketInkJS::Runtime &runtime,
     return runtime.fail("directory read failed");
   }
   if (context.truncated) {
-    return runtime.fail("fs.readdirSync is limited to 256 entries");
+    char message[64];
+    snprintf(message, sizeof(message), "fs.readdirSync is limited to %lu entries",
+             static_cast<unsigned long>(kPocketInkJSMaxDirectoryEntries));
+    return runtime.fail(message);
   }
   return context.entries;
 }
@@ -1975,7 +2087,7 @@ PocketInkJS::Value fsWriteFile(PocketInkJS::Runtime &runtime,
     return runtime.fail(
         "fs write expects path, string data, and optional encoding");
   }
-  char path[288];
+  char path[kPocketInkJSPathCapacity];
   if (!copyJsString(runtime, args[0], path, sizeof(path))) {
     return runtime.fail("file path is too long");
   }
@@ -2001,7 +2113,7 @@ PocketInkJS::Value nativeFsAppendFileSync(PocketInkJS::Runtime &runtime,
 PocketInkJS::Value nativeFsUnlinkSync(PocketInkJS::Runtime &runtime,
                                  const PocketInkJS::Value *args, size_t argc,
                                  void *) {
-  char path[288];
+  char path[kPocketInkJSPathCapacity];
   return argc == 1 && copyJsString(runtime, args[0], path, sizeof(path))
              ? apiStatusValue(runtime, appApiDeleteFile(path))
              : runtime.fail("fs.unlinkSync expects a file path");
@@ -2055,7 +2167,7 @@ PocketInkJS::Value nativeFilesPick(PocketInkJS::Runtime &runtime,
       (argc > 1 && !runtime.isString(args[1]))) {
     return runtime.fail("files.pick expects initialPath? and filter?");
   }
-  char initial[288] = "/";
+  char initial[kPocketInkJSPathCapacity] = "/";
   char filter[80] = {};
   if ((argc > 0 && !copyJsString(runtime, args[0], initial, sizeof(initial))) ||
       (argc > 1 && !copyJsString(runtime, args[1], filter, sizeof(filter)))) {
@@ -2238,9 +2350,9 @@ PocketInkJS::Value nativeHostedHttpListen(PocketInkJS::Runtime &runtime,
       rawPort < 1024 || rawPort > UINT16_MAX) {
     return runtime.fail("invalid HTTP server port");
   }
-  char staticDirectory[288] = {};
-  char username[96] = {};
-  char password[96] = {};
+  char staticDirectory[kPocketInkJSPathCapacity] = {};
+  char username[kPocketInkJSHttpCredentialCapacity] = {};
+  char password[kPocketInkJSHttpCredentialCapacity] = {};
   if (argc == 2) {
     const PocketInkJS::Value staticValue =
         runtime.objectGet(args[1], "staticDir");
@@ -2275,7 +2387,7 @@ PocketInkJS::Value registerHostedHttpRoute(PocketInkJS::Runtime &runtime,
   if (state == nullptr) {
     return runtime.fail("no PSRAM for HTTP routes");
   }
-  char path[192] = {};
+  char path[kPocketInkJSHttpRoutePathCapacity] = {};
   if (!copyJsString(runtime, args[0], path, sizeof(path)) || path[0] != '/') {
     return runtime.fail("invalid HTTP route path");
   }
@@ -2348,7 +2460,7 @@ PocketInkJS::Value nativeHostedHttpResponse(PocketInkJS::Runtime &runtime,
   }
   if (argc == 3) {
     const PocketInkJS::StringView type = runtime.stringView(args[2]);
-    if (type.size >= 64) {
+    if (type.size >= kPocketInkJSHttpContentTypeCapacity) {
       return runtime.fail("HTTP response content type is too long");
     }
     for (size_t i = 0; i < type.size; i++) {
@@ -2375,7 +2487,7 @@ PocketInkJS::Value nativeHostedHttpResponse(PocketInkJS::Runtime &runtime,
 
 bool pumpHostedHttp(PocketInkJS::Runtime &runtime, bool &processed) {
   processed = false;
-  for (uint8_t count = 0; count < 4; count++) {
+  for (uint8_t count = 0; count < kPocketInkJSHttpRequestsPerUpdate; count++) {
     AppApiHttpRequest request;
     const AppApiStatus status = appApiHttpNextRequest(request);
     if (status == kAppApiEnd) {
@@ -2493,14 +2605,14 @@ bool pumpHostedHttp(PocketInkJS::Runtime &runtime, bool &processed) {
             ? runtime.stringView(runtime.objectGet(handled.value,
                                                    "contentType"))
             : PocketInkJS::StringView{responseType, strlen(responseType)};
-    char copiedType[64] = {};
+    char copiedType[kPocketInkJSHttpContentTypeCapacity] = {};
     if (contentType.size >= sizeof(copiedType)) {
       appApiHttpRespond(request.requestId, 500, "text/plain", nullptr, 0);
       continue;
     }
     memcpy(copiedType, contentType.data, contentType.size);
     copiedType[contentType.size] = '\0';
-    if (body.size > 64U * 1024U ||
+    if (body.size > kPocketInkJSMaxHttpResponseBytes ||
         appApiHttpRespond(request.requestId, responseStatus, copiedType,
                           reinterpret_cast<const uint8_t *>(body.data),
                           body.size) != AppApiStatus::Ok) {
@@ -2539,7 +2651,8 @@ PocketInkJS::Value nativeAudioCapture(PocketInkJS::Runtime &runtime,
     return runtime.undefined();
   }
   const double duration = runtime.toNumber(args[0]);
-  if (duration < 1 || duration > 60000 || std::floor(duration) != duration) {
+  if (duration < 1 || duration > kPocketInkJSMaxAudioCaptureMs ||
+      std::floor(duration) != duration) {
     return runtime.fail("invalid capture duration");
   }
   PocketInkJS::Value promise = runtime.makePromise();
@@ -2580,7 +2693,7 @@ PocketInkJS::Value nativeAudioCapturePcm16(PocketInkJS::Runtime &runtime,
 
 PocketInkJS::Value nativeAudioLoad(PocketInkJS::Runtime &runtime,
                               const PocketInkJS::Value *args, size_t argc, void *) {
-  char path[288];
+  char path[kPocketInkJSPathCapacity];
   return argc == 1 && copyJsString(runtime, args[0], path, sizeof(path))
              ? runtime.number(appApiAudioLoadPath(path))
              : runtime.fail("audio.load expects a path");
@@ -3559,14 +3672,20 @@ PocketInkJS::Value PocketInkJSApp::queueFetch(PocketInkJS::Runtime &vm,
 
   FetchRequest *request =
       static_cast<FetchRequest *>(allocatePsram(sizeof(FetchRequest)));
-  if (request == nullptr) {
+  void *completion = allocatePsram(sizeof(FetchCompletion));
+  if (request != nullptr)
+    new (request) FetchRequest();
+  if (request != nullptr && completion != nullptr) {
+    request->completion = new (completion) FetchCompletion();
+  } else {
+    releaseFetchRequest(request);
+    heap_caps_free(completion);
     PocketInkJS::Value promise = vm.makePromise();
     if (vm.isUndefined(promise))
       return promise;
     vm.settlePromise(promise, vm.makeString("no PSRAM for fetch request"), true);
     return promise;
   }
-  new (request) FetchRequest();
   memcpy(request->url, url.data, url.size);
   request->url[url.size] = '\0';
 
@@ -3603,7 +3722,8 @@ PocketInkJS::Value PocketInkJSApp::queueFetch(PocketInkJS::Runtime &vm,
     const PocketInkJS::Value timeout = vm.objectGet(options, "timeout");
     if (!vm.isUndefined(timeout)) {
       const double raw = vm.toNumber(timeout);
-      if (!std::isfinite(raw) || raw < 100 || raw > 30000) {
+      if (!std::isfinite(raw) || raw < kPocketInkJSMinFetchTimeoutMs ||
+          raw > kPocketInkJSMaxFetchTimeoutMs) {
         releaseFetchRequest(request);
         return vm.fail(PocketInkJS::ErrorCode{173});
       }
@@ -3636,30 +3756,30 @@ PocketInkJS::Value PocketInkJSApp::queueFetch(PocketInkJS::Runtime &vm,
         releaseFetchRequest(request);
         return vm.fail(PocketInkJS::ErrorCode{177});
       }
-      const size_t count = vm.objectPropertyCount(headers);
-      if (count > sizeof(request->headers) / sizeof(request->headers[0])) {
+      if (vm.objectPropertyCount(headers) > kPocketInkJSMaxFetchHeaders) {
         releaseFetchRequest(request);
         return vm.fail(PocketInkJS::ErrorCode{178});
       }
-      for (size_t i = 0; i < count; i++) {
-        PocketInkJS::Value key;
-        PocketInkJS::Value value;
-        vm.objectPropertyAt(headers, i, &key, &value);
+      uint32_t cursor = 0;
+      PocketInkJS::Value key;
+      PocketInkJS::Value value;
+      while (vm.nextProperty(headers, cursor, &key, &value)) {
         if (!vm.isString(value)) {
           releaseFetchRequest(request);
           return vm.fail(PocketInkJS::ErrorCode{179});
         }
         const PocketInkJS::StringView keyText = vm.stringView(key);
         const PocketInkJS::StringView valueText = vm.stringView(value);
-        if (keyText.size >= sizeof(request->headers[i].name) ||
-            valueText.size >= sizeof(request->headers[i].value)) {
+        FetchHeader &header = request->headers[request->headerCount];
+        if (keyText.size >= sizeof(header.name) ||
+            valueText.size >= sizeof(header.value)) {
           releaseFetchRequest(request);
           return vm.fail(PocketInkJS::ErrorCode{180});
         }
-        memcpy(request->headers[i].name, keyText.data, keyText.size);
-        memcpy(request->headers[i].value, valueText.data, valueText.size);
-        request->headers[i].name[keyText.size] = '\0';
-        request->headers[i].value[valueText.size] = '\0';
+        memcpy(header.name, keyText.data, keyText.size);
+        memcpy(header.value, valueText.data, valueText.size);
+        header.name[keyText.size] = '\0';
+        header.value[valueText.size] = '\0';
         request->headerCount++;
       }
     }
@@ -3674,7 +3794,7 @@ PocketInkJS::Value PocketInkJSApp::queueFetch(PocketInkJS::Runtime &vm,
     releaseFetchRequest(request);
     return vm.undefined();
   }
-  request->promise = retained;
+  request->completion->promise = retained;
   if (!ensureAsyncWorker() ||
       xQueueSend(asyncState->requests, &request, 0) != pdPASS) {
     releaseFetchRequest(request);
@@ -3731,11 +3851,15 @@ bool PocketInkJSApp::pumpAsyncCompletions() {
 bool PocketInkJSApp::waitForPromise(PocketInkJS::Runtime &vm, PocketInkJS::Value promise) {
   const uint32_t startedAt = millis();
   while (vm.promiseState(promise) == PocketInkJS::PromiseState::Pending &&
-         status[0] == '\0' && millis() - startedAt < 31000U) {
-    pumpAsyncCompletions();
-    vTaskDelay(pdMS_TO_TICKS(1));
+         !vm.hasPendingJobs() && status[0] == '\0' &&
+         millis() - startedAt < kPocketInkJSAwaitTimeoutMs) {
+    if (!pumpAsyncCompletions())
+      vTaskDelay(pdMS_TO_TICKS(1));
   }
-  return vm.promiseState(promise) != PocketInkJS::PromiseState::Pending;
+  // Ready jobs are progress too: the VM runs them and then asks again.
+  return status[0] == '\0' &&
+         (vm.hasPendingJobs() ||
+          vm.promiseState(promise) != PocketInkJS::PromiseState::Pending);
 }
 
 PocketInkJS::Value PocketInkJSApp::scheduleTimer(PocketInkJS::Runtime &vm,
@@ -3811,23 +3935,22 @@ bool PocketInkJSApp::pumpTimers() {
     const PocketInkJS::Value callback = runtime->retained(slot.callback);
     const PocketInkJS::Value arguments = runtime->retained(slot.arguments);
     const size_t argc = runtime->arrayLength(arguments);
-    PocketInkJS::Value argv[16];
+    PocketInkJS::Value argv[kPocketInkJSMaxCallArguments];
     for (size_t i = 0; i < argc && i < sizeof(argv) / sizeof(argv[0]); i++)
       argv[i] = runtime->arrayAt(arguments, i);
     const bool oneShot = slot.intervalMs == 0;
     if (oneShot) {
-      slot.active = false;
+      // Free the slot first: the callback may schedule into it. call() roots
+      // the callback and arguments itself, and GC cannot run before then.
+      runtime->release(slot.callback);
+      runtime->release(slot.arguments);
+      slot = TimerSlot{};
     } else {
       slot.dueAt = now + slot.intervalMs;
     }
     logPocketInkJSStackLow("timer");
     const PocketInkJS::RunResult result = runtime->call(callback, argv, argc);
     logPocketInkJSStackLow("timer");
-    if (oneShot) {
-      runtime->release(slot.callback);
-      runtime->release(slot.arguments);
-      slot = TimerSlot{};
-    }
     if (!result.ok) {
       setRuntimeError();
       break;
@@ -3879,7 +4002,7 @@ bool PocketInkJSApp::pumpSystemModal() {
   PocketInkJS::Value result = runtime->undefined();
   switch (systemModal) {
   case PocketInkJSSystemModal::FilePicker: {
-    char path[288];
+    char path[kPocketInkJSPathCapacity];
     status = appApiTakePickedFile(path, sizeof(path));
     if (status == AppApiStatus::Ok) {
       result = runtime->makeString(path);
@@ -3887,8 +4010,9 @@ bool PocketInkJSApp::pumpSystemModal() {
     break;
   }
   case PocketInkJSSystemModal::Keyboard: {
-    char text[256];
-    status = appApiGetKeyboardInput("", 0, 255, text, sizeof(text));
+    char text[kPocketInkJSMaxKeyboardCharacters + 1U];
+    status = appApiGetKeyboardInput("", 0, kPocketInkJSMaxKeyboardCharacters,
+                                    text, sizeof(text));
     if (status == AppApiStatus::Ok) {
       result = runtime->makeString(text);
     }
@@ -3960,10 +4084,10 @@ PocketInkJS::Value nativeConfigGet(PocketInkJS::Runtime &runtime,
     return runtime.fail(PocketInkJS::ErrorCode{186});
   }
   const PocketInkJS::StringView key = runtime.stringView(args[0]);
-  if (key.size >= 64) {
+  if (key.size >= kPocketInkJSConfigKeyCapacity) {
     return runtime.fail(PocketInkJS::ErrorCode{187});
   }
-  char keyText[64];
+  char keyText[kPocketInkJSConfigKeyCapacity];
   memcpy(keyText, key.data, key.size);
   keyText[key.size] = '\0';
   char value[CONFIG_VALUE_MAX];
@@ -3979,10 +4103,10 @@ PocketInkJS::Value nativeConfigSet(PocketInkJS::Runtime &runtime,
     return runtime.fail(PocketInkJS::ErrorCode{188});
   }
   const PocketInkJS::StringView key = runtime.stringView(args[0]);
-  if (key.size >= 64) {
+  if (key.size >= kPocketInkJSConfigKeyCapacity) {
     return runtime.fail(PocketInkJS::ErrorCode{187});
   }
-  char keyText[64];
+  char keyText[kPocketInkJSConfigKeyCapacity];
   memcpy(keyText, key.data, key.size);
   keyText[key.size] = '\0';
   char value[CONFIG_VALUE_MAX];
@@ -4001,10 +4125,10 @@ PocketInkJS::Value nativeHttpGet(PocketInkJS::Runtime &runtime,
     return runtime.fail(PocketInkJS::ErrorCode{190});
   }
   const PocketInkJS::StringView url = runtime.stringView(args[0]);
-  if (url.size == 0 || url.size >= 512) {
+  if (url.size == 0 || url.size >= kPocketInkJSUrlCapacity) {
     return runtime.fail(PocketInkJS::ErrorCode{191});
   }
-  char urlText[512];
+  char urlText[kPocketInkJSUrlCapacity];
   memcpy(urlText, url.data, url.size);
   urlText[url.size] = '\0';
   size_t limit = kPocketInkJSMaxHttpBytes;
@@ -4020,6 +4144,7 @@ PocketInkJS::Value nativeHttpGet(PocketInkJS::Runtime &runtime,
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
+  http.useHTTP10(true); // No chunked bodies; see readHttpBody().
   http.setTimeout(kPocketInkJSHttpTimeoutMs);
   if (!http.begin(client, urlText)) {
     return runtime.fail(PocketInkJS::ErrorCode{193});
@@ -4030,54 +4155,16 @@ PocketInkJS::Value nativeHttpGet(PocketInkJS::Runtime &runtime,
     http.end();
     return runtime.fail(PocketInkJS::ErrorCode{194});
   }
-  const int expected = http.getSize();
-  if (expected > 0 && static_cast<size_t>(expected) > limit) {
-    http.end();
-    return runtime.fail(PocketInkJS::ErrorCode{195});
-  }
-  if (expected == 0) {
-    http.end();
-    return runtime.makeString("");
-  }
-  const size_t allocationSize =
-      expected > 0 ? static_cast<size_t>(expected) : limit;
-  if (allocationSize == 0) {
-    http.end();
-    return runtime.makeString("");
-  }
-  uint8_t *buffer = static_cast<uint8_t *>(allocatePsram(allocationSize));
-  if (buffer == nullptr) {
-    http.end();
-    return runtime.fail(PocketInkJS::ErrorCode{196});
-  }
-  auto *stream = http.getStreamPtr();
-  size_t length = 0;
-  const unsigned long startedAt = millis();
-  while (length < allocationSize) {
-    while (stream->available() > 0 && length < allocationSize) {
-      const int byte = stream->read();
-      if (byte < 0) {
-        break;
-      }
-      buffer[length++] = static_cast<uint8_t>(byte);
-    }
-    if ((expected >= 0 && length >= static_cast<size_t>(expected)) ||
-        (!stream->connected() && stream->available() <= 0)) {
-      break;
-    }
-    if (millis() - startedAt >= kPocketInkJSHttpTimeoutMs) {
-      break;
-    }
-    delay(1);
-  }
+  uint8_t *body = nullptr;
+  size_t bodyBytes = 0;
+  const PocketInkJS::ErrorCode error = readHttpBody(
+      http, limit, kPocketInkJSHttpTimeoutMs, nullptr, &body, &bodyBytes);
   http.end();
-  if (expected > 0 && length != static_cast<size_t>(expected)) {
-    heap_caps_free(buffer);
-    return runtime.fail(PocketInkJS::ErrorCode{197});
-  }
-  PocketInkJS::Value result = runtime.makeString(
-      reinterpret_cast<const char *>(buffer), length);
-  heap_caps_free(buffer);
+  const PocketInkJS::Value result =
+      error == PocketInkJS::ErrorCode{}
+          ? runtime.makeString(reinterpret_cast<const char *>(body), bodyBytes)
+          : runtime.fail(error);
+  heap_caps_free(body);
   return result;
 #else
   (void)args;
@@ -4149,9 +4236,9 @@ PocketInkJS::Value nativeUiButton(PocketInkJS::Runtime &runtime,
   if (PocketInkJSDrawTarget == nullptr)
     return runtime.undefined();
   const PocketInkJS::StringView label = runtime.stringView(args[4]);
-  if (label.size >= 96)
+  if (label.size >= kPocketInkJSButtonLabelCapacity)
     return runtime.fail(PocketInkJS::ErrorCode{203});
-  char text[96];
+  char text[kPocketInkJSButtonLabelCapacity];
   memcpy(text, label.data, label.size);
   text[label.size] = '\0';
   TouchButtonContent content;
@@ -4243,9 +4330,9 @@ PocketInkJS::Value nativeUiSelectDraw(PocketInkJS::Runtime &runtime,
         !runtime.isString(labelValue))
       return runtime.fail(PocketInkJS::ErrorCode{205});
     const PocketInkJS::StringView label = runtime.stringView(labelValue);
-    if (label.size >= 64)
+    if (label.size >= kPocketInkJSSelectLabelCapacity)
       return runtime.fail(PocketInkJS::ErrorCode{206});
-    char text[64];
+    char text[kPocketInkJSSelectLabelCapacity];
     memcpy(text, label.data, label.size);
     text[label.size] = '\0';
     const bool pressed = runtime.toNumber(runtime.objectGet(option, "value")) ==
@@ -4286,13 +4373,15 @@ PocketInkJS::Value nativeGetKeyboardInput(PocketInkJS::Runtime &runtime,
     return runtime.fail("ui.getKeyboardInput expects initialText, layout?, maxLength?");
   }
   const double layoutValue = argc > 1 ? runtime.toNumber(args[1]) : 0;
-  const double maxValue = argc > 2 ? runtime.toNumber(args[2]) : 255;
+  const double maxValue = argc > 2 ? runtime.toNumber(args[2])
+                                   : kPocketInkJSMaxKeyboardCharacters;
   if (!std::isfinite(layoutValue) || !std::isfinite(maxValue) ||
-      layoutValue < 0 || layoutValue > 2 || maxValue < 1 || maxValue > 255 ||
+      layoutValue < 0 || layoutValue > 2 || maxValue < 1 ||
+      maxValue > kPocketInkJSMaxKeyboardCharacters ||
       std::floor(layoutValue) != layoutValue || std::floor(maxValue) != maxValue) {
     return runtime.fail("invalid keyboard options");
   }
-  char initial[256];
+  char initial[kPocketInkJSMaxKeyboardCharacters + 1U];
   if (!copyJsString(runtime, args[0], initial, sizeof(initial)) ||
       strlen(initial) > static_cast<size_t>(maxValue)) {
     return runtime.fail("initial keyboard text is too long");
@@ -4801,11 +4890,18 @@ void PocketInkJSApp::load() {
     return;
   }
   PocketInkJS::Options options;
-  options.maxBindings = 512;
-  options.maxNatives = 112;
-  options.maxHostRoots = 64;
-  options.maxCallDepth = 24;
-  options.maxSteps = 160000;
+  options.maxBindings = kPocketInkJSMaxBindings;
+  options.maxNatives = kPocketInkJSMaxNatives;
+  options.maxHostRoots = kPocketInkJSMaxHostRoots;
+  options.maxCallDepth = kPocketInkJSMaxCallDepth;
+  options.maxCallArguments = kPocketInkJSMaxCallArguments;
+  options.maxNativeStackBytes = kPocketInkJSNativeStackBudgetBytes;
+  options.maxSteps = kPocketInkJSMaxSteps;
+  options.maxGarbageBytes = kPocketInkJSMaxGarbageBytes;
+  options.maxSkipSpans = kPocketInkJSMaxSkipSpans;
+  options.maxModules = kPocketInkJSMaxModules;
+  options.maxModuleSourceBytes = kPocketInkJSMaxModuleSourceBytes;
+  options.maxImportedSourceBytes = kPocketInkJSMaxImportedSourceBytes;
   options.nowMilliseconds = PocketInkJSNowMilliseconds;
   options.awaitPending = awaitPendingPromise;
   options.awaitUserData = this;
