@@ -1,7 +1,7 @@
 #ifndef TTS_BENCHMARK_H
 #define TTS_BENCHMARK_H
 
-#include "tts/inflect_tts_wrapper.h"
+#include "tts/tts_wrapper.h"
 
 #include <atomic>
 #include <mutex>

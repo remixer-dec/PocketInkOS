@@ -257,7 +257,7 @@ if [[ "$TTS_APPS" != "0" ]]; then
   FILES+=( \
     "$ROOT/src/apps/tts_app.cpp" \
     "$ROOT/src/tts/ggml_backend_registry_esp32.cpp" \
-    "$ROOT/src/tts/inflect_tts_wrapper.cpp" \
+    "$ROOT/src/tts/tts_wrapper.cpp" \
     "$ROOT/src/tts/tts_benchmark.cpp" \
     "$ROOT/src/tts/tts_ggml_psram_buffer.cpp" \
     "$ROOT/src/tts/NanoVoice/src/atom_model.cpp" \

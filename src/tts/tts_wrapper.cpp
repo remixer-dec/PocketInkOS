@@ -1,4 +1,4 @@
-#include "tts/inflect_tts_wrapper.h"
+#include "tts/tts_wrapper.h"
 
 #include "tts/tts_ggml_psram_buffer.h"
 #include "inflect-nano.h"

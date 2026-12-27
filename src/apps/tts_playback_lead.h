@@ -1,7 +1,7 @@
 #ifndef TTS_PLAYBACK_LEAD_H
 #define TTS_PLAYBACK_LEAD_H
 
-#include "tts/inflect_tts_wrapper.h"
+#include "tts/tts_wrapper.h"
 
 #include <stddef.h>
 

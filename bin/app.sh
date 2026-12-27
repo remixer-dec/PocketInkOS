@@ -120,7 +120,7 @@ if [[ "$TTS_APPS" != "0" ]]; then
   TTS_SOURCES=(
     "apps/tts_app.cpp"
     "tts/ggml_backend_registry_esp32.cpp"
-    "tts/inflect_tts_wrapper.cpp"
+    "tts/tts_wrapper.cpp"
     "tts/tts_benchmark.cpp"
     "tts/tts_ggml_psram_buffer.cpp"
     "tts/NanoVoice/src/atom_model.cpp"

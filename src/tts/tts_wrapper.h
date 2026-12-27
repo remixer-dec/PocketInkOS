@@ -1,5 +1,5 @@
-#ifndef INFLECT_TTS_WRAPPER_H
-#define INFLECT_TTS_WRAPPER_H
+#ifndef TTS_WRAPPER_H
+#define TTS_WRAPPER_H
 
 #include <atomic>
 #include <mutex>

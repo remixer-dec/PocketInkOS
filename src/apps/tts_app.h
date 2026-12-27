@@ -4,7 +4,7 @@
 #include "apps/tts_playback_lead.h"
 #include "sys/audio/audio_playback_renderer.h"
 #include "sys/services/touch_input.h"
-#include "tts/inflect_tts_wrapper.h"
+#include "tts/tts_wrapper.h"
 #include "tts/tts_benchmark.h"
 #include "ui/components/t9_keyboard_component.h"
 #include "ui/ui_helpers.h"
