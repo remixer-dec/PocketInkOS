@@ -1,9 +1,11 @@
 #ifndef TTS_APP_H
 #define TTS_APP_H
 
+#include "apps/tts_playback_lead.h"
 #include "sys/audio/audio_playback_renderer.h"
 #include "sys/services/touch_input.h"
-#include "tts/inflect_tts_wrapper.h"
+#include "tts/tts_wrapper.h"
+#include "tts/tts_benchmark.h"
 #include "ui/components/t9_keyboard_component.h"
 #include "ui/ui_helpers.h"
 #include "ui/qwerty_zoom/qwerty_zoom_keyboard_component.h"
@@ -55,6 +57,9 @@ private:
   uint8_t griffinLimIterations = 4;
   uint8_t packedQuantTimeTile = 32;
   NumericSetting numericSetting = NumericSetting::GriffinLimIterations;
+  tts::VoiceCatalog voiceCatalog;
+  uint8_t voiceIndex = 0;
+  uint8_t phraseIndex = 0;
   char status[96] = "Enter text";
   char taskText[MAX_TEXT_LENGTH + 1] = {};
   std::atomic<bool> taskRunning{false};
@@ -65,7 +70,16 @@ private:
   tts::SynthesisResult lastResult;
   AudioPlaybackRenderer renderer;
   size_t playbackCursor = 0;
+  // Streaming playback plays silence until leadFrames beyond the first burst
+  // are buffered (or synthesis ends); fillPlayback owns the last two.
+  TtsPlaybackLead playbackLead;
+  size_t leadFrames = 0;
+  size_t firstBurst = 0;
+  bool leadReached = false;
+  uint32_t playbackRetryAt = 0; // millis(); a failed streaming start retries
   UiPressFeedback press;
+  tts::Benchmark benchmark;
+  bool benchmarkShown = false; // status shows the benchmark's line
 
   T9KeyboardComponent inputKeyboard;
   QwertyZoomKeyboardComponent zoomKeyboard;
@@ -73,16 +87,25 @@ private:
   void openKeyboard();
   void openNumberKeyboard(NumericSetting setting);
   void closeKeyboard();
+  void nextSamplePhrase();
   void applyNumberText();
   void toggleVocoderBackend();
   void toggleModelVersion();
+  void refreshVoiceCatalog();
+  void cycleVoice();
   const char *vocoderBackendName() const;
   const char *modelVersionName() const;
+  const char *voiceName() const;
+  const char *voiceButtonLabel() const;
   void drawKeyboard(Adafruit_GFX &gfx);
   void drawMain(Adafruit_GFX &gfx);
   bool handleKeyboardTouch(const TouchPoint &point);
   bool startSynthesis();
+  void startBenchmark();
   bool startPlayback();
+  void stopPlayback();
+  bool synthesisBusy() const;
+  tts::SynthesisOptions synthesisOptions() const;
   void finishSynthesis();
   void setStatus(const char *nextStatus);
   static void synthesisTaskEntry(void *user);

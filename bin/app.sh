@@ -63,6 +63,11 @@ trap cleanup EXIT
 
 log "Generating compile wrappers for nested source files"
 rm -f "$ALL_MODULES_CPP"
+# The source list can change between builds, including a source changing
+# between .c and .cpp. Remove all numbered wrappers before reassigning module
+# numbers so stale wrappers cannot make Arduino compile an implementation
+# twice.
+rm -f "$SKETCH_DIR"/${AUTOGEN_PREFIX}*.cpp "$SKETCH_DIR"/${AUTOGEN_PREFIX}*.c
 index=0
 write_if_changed() {
   local path="$1"
@@ -101,7 +106,6 @@ done < <(
     ! -name "${AUTOGEN_PREFIX}*.cpp" \
     ! -path "$SKETCH_DIR/apps/tts_app.cpp" \
     ! -path "$SKETCH_DIR/tts/*" \
-    ! -path "$SKETCH_DIR/InflectNanoTTS/*" \
     ! -path "$SKETCH_DIR/fs/providers/audio_file_viewer.cpp" \
     | sort
 )
@@ -113,52 +117,62 @@ if [[ "$EXTENDED" != "0" ]]; then
 fi
 
 if [[ "$TTS_APPS" != "0" ]]; then
-  INFLECT_SOURCES=(
+  TTS_SOURCES=(
     "apps/tts_app.cpp"
     "tts/ggml_backend_registry_esp32.cpp"
-    "tts/inflect_tts_wrapper.cpp"
+    "tts/tts_wrapper.cpp"
+    "tts/tts_benchmark.cpp"
     "tts/tts_ggml_psram_buffer.cpp"
-    "tts/InflectNanoTTS/src/synthesizer.cpp"
-    "tts/InflectNanoTTS/src/griffin_lim_vocoder.cpp"
-    "tts/InflectNanoTTS/src/model_loader.cpp"
-    "tts/InflectNanoTTS/src/acoustic_model.cpp"
-    "tts/InflectNanoTTS/src/vocoder_model.cpp"
-    "tts/InflectNanoTTS/src/text_frontend.cpp"
-    "tts/InflectNanoTTS/ggml/src/ggml.c"
-    "tts/InflectNanoTTS/ggml/src/ggml.cpp"
-    "tts/InflectNanoTTS/ggml/src/ggml-alloc.c"
-    "tts/InflectNanoTTS/ggml/src/ggml-backend.cpp"
-    "tts/InflectNanoTTS/ggml/src/ggml-backend-meta.cpp"
-    "tts/InflectNanoTTS/ggml/src/ggml-threading.cpp"
-    "tts/InflectNanoTTS/ggml/src/ggml-quants.c"
-    "tts/InflectNanoTTS/ggml/src/gguf.cpp"
-    "tts/InflectNanoTTS/ggml/src/ggml-cpu/ggml-cpu.c"
-    "tts/InflectNanoTTS/ggml/src/ggml-cpu/ggml-cpu.cpp"
-    "tts/InflectNanoTTS/ggml/src/ggml-cpu/repack.cpp"
-    "tts/InflectNanoTTS/ggml/src/ggml-cpu/hbm.cpp"
-    "tts/InflectNanoTTS/ggml/src/ggml-cpu/quants.c"
-    "tts/InflectNanoTTS/ggml/src/ggml-cpu/traits.cpp"
-    "tts/InflectNanoTTS/ggml/src/ggml-cpu/binary-ops.cpp"
-    "tts/InflectNanoTTS/ggml/src/ggml-cpu/unary-ops.cpp"
-    "tts/InflectNanoTTS/ggml/src/ggml-cpu/vec.cpp"
-    "tts/InflectNanoTTS/ggml/src/ggml-cpu/ops.cpp"
+    "tts/NanoVoice/src/atom_model.cpp"
+    "tts/NanoVoice/src/atom_frontend.cpp"
+    "tts/NanoVoice/src/atom_synthesizer.cpp"
+    "tts/NanoVoice/src/atom_dsp.cpp"
+    "tts/NanoVoice/src/atom_dsp_fast.cpp"
+    "tts/NanoVoice/src/atom_dsp_kernels.c"
+    "tts/NanoVoice/src/chotu_model.cpp"
+    "tts/NanoVoice/src/chotu_synthesizer.cpp"
+    "tts/NanoVoice/src/synthesizer.cpp"
+    "tts/NanoVoice/src/griffin_lim_vocoder.cpp"
+    "tts/NanoVoice/src/model_loader.cpp"
+    "tts/NanoVoice/src/acoustic_model.cpp"
+    "tts/NanoVoice/src/vocoder_model.cpp"
+    "tts/NanoVoice/src/text_frontend.cpp"
+    "tts/NanoVoice/src/v2_symbols.cpp"
+    "tts/NanoVoice/src/v2_frontend.cpp"
+    "tts/NanoVoice/src/v2_model.cpp"
+    "tts/NanoVoice/src/sano_frontend.cpp"
+    "tts/NanoVoice/src/ruleset_lexicon.cpp"
+    "tts/NanoVoice/src/sano_model.cpp"
+    "tts/NanoVoice/src/sano_dsp.cpp"
+    "tts/NanoVoice/src/model_discovery.cpp"
+    "tts/NanoVoice/src/sano_conv.cpp"
+    "tts/NanoVoice/src/sano_piper_decoder.cpp"
+    "tts/NanoVoice/ggml/src/ggml.c"
+    "tts/NanoVoice/ggml/src/ggml.cpp"
+    "tts/NanoVoice/ggml/src/ggml-alloc.c"
+    "tts/NanoVoice/ggml/src/ggml-backend.cpp"
+    "tts/NanoVoice/ggml/src/ggml-backend-meta.cpp"
+    "tts/NanoVoice/ggml/src/ggml-threading.cpp"
+    "tts/NanoVoice/ggml/src/ggml-quants.c"
+    "tts/NanoVoice/ggml/src/gguf.cpp"
+    "tts/NanoVoice/ggml/src/ggml-cpu/ggml-cpu.c"
+    "tts/NanoVoice/ggml/src/ggml-cpu/ggml-cpu.cpp"
+    "tts/NanoVoice/ggml/src/ggml-cpu/repack.cpp"
+    "tts/NanoVoice/ggml/src/ggml-cpu/hbm.cpp"
+    "tts/NanoVoice/ggml/src/ggml-cpu/quants.c"
+    "tts/NanoVoice/ggml/src/ggml-cpu/traits.cpp"
+    "tts/NanoVoice/ggml/src/ggml-cpu/binary-ops.cpp"
+    "tts/NanoVoice/ggml/src/ggml-cpu/unary-ops.cpp"
+    "tts/NanoVoice/ggml/src/ggml-cpu/vec.cpp"
+    "tts/NanoVoice/ggml/src/ggml-cpu/ops.cpp"
   )
-  for rel_path in "${INFLECT_SOURCES[@]}"; do
+  for rel_path in "${TTS_SOURCES[@]}"; do
     emit_wrapper "$SKETCH_DIR/$rel_path"
   done
 fi
-for stale in "$SKETCH_DIR"/${AUTOGEN_PREFIX}*.cpp "$SKETCH_DIR"/${AUTOGEN_PREFIX}*.c; do
-  [[ -e "$stale" ]] || continue
-  base="${stale##*/${AUTOGEN_PREFIX}}"
-  num="${base%%.*}"
-  if [[ "$num" =~ ^[0-9]+$ && "$num" -ge "$index" ]]; then
-    rm -f "$stale"
-  fi
-done
-
 COMPILE_ARGS=(arduino-cli compile --fqbn "$FQBN" --build-path "$BUILD_DIR")
-INFLECT_FLAGS=""
-append_inflect_flag() {
+TTS_FLAGS=""
+append_tts_flag() {
   local name="$1"
   local default_value="$2"
   local value="${!name:-$default_value}"
@@ -166,10 +180,10 @@ append_inflect_flag() {
     printf '%s must be 0 or 1, got %q\n' "$name" "$value" >&2
     exit 1
   fi
-  INFLECT_FLAGS+=" -D$name=$value"
+  TTS_FLAGS+=" -D$name=$value"
   printf -v "$3" '%s' "$value"
 }
-append_inflect_int_flag() {
+append_tts_int_flag() {
   local name="$1"
   local default_value="$2"
   local value="${!name:-$default_value}"
@@ -177,10 +191,10 @@ append_inflect_int_flag() {
     printf '%s must be a positive integer, got %q\n' "$name" "$value" >&2
     exit 1
   fi
-  INFLECT_FLAGS+=" -D$name=$value"
+  TTS_FLAGS+=" -D$name=$value"
   printf -v "$3" '%s' "$value"
 }
-append_inflect_nonnegative_int_flag() {
+append_tts_nonnegative_int_flag() {
   local name="$1"
   local default_value="$2"
   local value="${!name:-$default_value}"
@@ -188,10 +202,10 @@ append_inflect_nonnegative_int_flag() {
     printf '%s must be a non-negative integer, got %q\n' "$name" "$value" >&2
     exit 1
   fi
-  INFLECT_FLAGS+=" -D$name=$value"
+  TTS_FLAGS+=" -D$name=$value"
   printf -v "$3" '%s' "$value"
 }
-append_inflect_symbol_flag() {
+append_tts_symbol_flag() {
   local name="$1"
   local default_value="$2"
   local allowed="$3"
@@ -207,20 +221,21 @@ append_inflect_symbol_flag() {
       exit 1
       ;;
   esac
-  INFLECT_FLAGS+=" -D$name=$value"
+  TTS_FLAGS+=" -D$name=$value"
   printf -v "$4" '%s' "$value"
 }
 if [[ "$TTS_APPS" != "0" ]]; then
-  INFLECT_FLAGS="-DINFLECT_LOW_MEMORY -include $SKETCH_DIR/tts/ggml_config_arduino.h -I$SKETCH_DIR -I$SKETCH_DIR/tts/InflectNanoTTS/src -I$SKETCH_DIR/tts/InflectNanoTTS/ggml/include -I$SKETCH_DIR/tts/InflectNanoTTS/ggml/src -I$SKETCH_DIR/tts/InflectNanoTTS/ggml/src/ggml-cpu"
-  append_inflect_flag INFLECT_USE_ESP_DSP_CONTIG 0 INFLECT_DSP_CONTIG
-  append_inflect_flag INFLECT_USE_ESP_DSP_STRIDED 1 INFLECT_DSP_STRIDED
-  append_inflect_flag INFLECT_USE_RESBLOCK_IM2COL 1 INFLECT_RESBLOCK_IM2COL
-  append_inflect_symbol_flag INFLECT_VOCODER_BACKEND neural "neural griffin_lim" INFLECT_BACKEND
-  append_inflect_nonnegative_int_flag INFLECT_GRIFFIN_LIM_ITERS 8 INFLECT_GL_ITERS
-  append_inflect_flag INFLECT_PROFILE_ACOUSTIC_OPS 0 INFLECT_ACOUSTIC_PROFILE
-  append_inflect_flag INFLECT_PROFILE_VOCODER_OPS 0 INFLECT_VOCODER_PROFILE
-  append_inflect_flag INFLECT_ACOUSTIC_SKIP_POSTNET 0 INFLECT_SKIP_POSTNET
-  log "TTS enabled: low_memory=1 esp_dsp_contig=$INFLECT_DSP_CONTIG esp_dsp_strided=$INFLECT_DSP_STRIDED resblock_im2col=$INFLECT_RESBLOCK_IM2COL backend=$INFLECT_BACKEND griffin_lim_iters=$INFLECT_GL_ITERS profile_acoustic=$INFLECT_ACOUSTIC_PROFILE profile_vocoder=$INFLECT_VOCODER_PROFILE acoustic_skip_postnet=$INFLECT_SKIP_POSTNET"
+  TTS_FLAGS="-DLOW_MEMORY_DEVICE -include $SKETCH_DIR/tts/ggml_config_arduino.h -I$SKETCH_DIR -I$SKETCH_DIR/tts/NanoVoice/src -I$SKETCH_DIR/tts/NanoVoice/ggml/include -I$SKETCH_DIR/tts/NanoVoice/ggml/src -I$SKETCH_DIR/tts/NanoVoice/ggml/src/ggml-cpu"
+  append_tts_flag INFLECT_USE_ESP_DSP_CONTIG 0 INFLECT_DSP_CONTIG
+  append_tts_flag INFLECT_USE_ESP_DSP_STRIDED 1 INFLECT_DSP_STRIDED
+  append_tts_symbol_flag INFLECT_VOCODER_BACKEND neural "neural griffin_lim" INFLECT_BACKEND
+  append_tts_nonnegative_int_flag INFLECT_GRIFFIN_LIM_ITERS 8 INFLECT_GL_ITERS
+  append_tts_flag INFLECT_PROFILE_ACOUSTIC_OPS 0 INFLECT_ACOUSTIC_PROFILE
+  append_tts_flag INFLECT_PROFILE_VOCODER_OPS 0 INFLECT_VOCODER_PROFILE
+  append_tts_flag INFLECT_PROFILE_VOCODER_DETAIL 0 INFLECT_VOCODER_DETAIL
+  append_tts_flag INFLECT_ACOUSTIC_SKIP_POSTNET 0 INFLECT_SKIP_POSTNET
+  append_tts_flag ENABLE_TTS_BENCHMARK 0 TTS_BENCHMARK
+  log "TTS enabled: low_memory=1 esp_dsp_contig=$INFLECT_DSP_CONTIG esp_dsp_strided=$INFLECT_DSP_STRIDED backend=$INFLECT_BACKEND griffin_lim_iters=$INFLECT_GL_ITERS profile_acoustic=$INFLECT_ACOUSTIC_PROFILE profile_vocoder=$INFLECT_VOCODER_PROFILE acoustic_skip_postnet=$INFLECT_SKIP_POSTNET benchmark=$TTS_BENCHMARK"
 else
   log "TTS disabled; set ENABLE_TTS=1 or WITH_TTS=1 to include it"
 fi
@@ -230,9 +245,9 @@ else
   log "Extended edition disabled; set ENABLE_EXTENDED=1 to include it"
 fi
 if [[ "$NETWORK_APPS" != "0" ]]; then
-  COMPILE_ARGS+=(--build-property "build.extra_flags=-DENABLE_NETWORK_APPS=1 -DENABLE_TTS=$TTS_APPS -DENABLE_EXTENDED=$EXTENDED $INFLECT_FLAGS")
+  COMPILE_ARGS+=(--build-property "build.extra_flags=-DENABLE_NETWORK_APPS=1 -DENABLE_TTS=$TTS_APPS -DENABLE_EXTENDED=$EXTENDED $TTS_FLAGS")
 else
-  COMPILE_ARGS+=(--build-property "build.extra_flags=-DENABLE_NETWORK_APPS=0 -DENABLE_TTS=$TTS_APPS -DENABLE_EXTENDED=$EXTENDED $INFLECT_FLAGS")
+  COMPILE_ARGS+=(--build-property "build.extra_flags=-DENABLE_NETWORK_APPS=0 -DENABLE_TTS=$TTS_APPS -DENABLE_EXTENDED=$EXTENDED $TTS_FLAGS")
 fi
 
 # NODEBUG=1: size-optimized release build. Strips symbols, enables LTO + section

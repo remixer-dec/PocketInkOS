@@ -54,6 +54,7 @@ struct ESPStub {
   uint32_t getPsramSize() { return 0; }
 };
 inline ESPStub ESP;
+inline uint32_t getCpuFrequencyMhz() { return 240; }
 inline void delay(unsigned long) {}
 inline void delayMicroseconds(unsigned int) {}
 inline unsigned long millis() { static unsigned long t = 0; return t += 16; }

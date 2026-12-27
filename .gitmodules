@@ -1,3 +1,3 @@
-[submodule "src/tts/InflectNanoTTS"]
-	path = src/tts/InflectNanoTTS
-	url = git@github.com:remixer-dec/InflectNanoTTS.cpp.git
+[submodule "src/tts/NanoVoice"]
+	path = src/tts/NanoVoice
+	url = git@github.com:remixer-dec/NanoVoice.cpp.git
