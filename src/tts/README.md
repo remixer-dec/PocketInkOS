@@ -1,19 +1,19 @@
 # TTS Integration
 
-This directory contains the firmware-side TTS integration. The InflectNanoTTS runtime is kept as a submodule at `src/tts/InflectNanoTTS`.
+This directory contains the firmware-side TTS integration. The NanoVoice runtime is kept as a submodule at `src/tts/NanoVoice`.
 
 ## Submodules
 
 Initialize the TTS runtime and its nested GGML submodule recursively:
 
 ```bash
-git submodule update --init --recursive src/tts/InflectNanoTTS
+git submodule update --init --recursive src/tts/NanoVoice
 ```
 
-InflectNanoTTS carries local GGML patches under `src/tts/InflectNanoTTS/patches/ggml/`. If `ggml` is reset or freshly initialized without those patches, reapply them from the InflectNanoTTS directory:
+NanoVoice carries local GGML patches under `src/tts/NanoVoice/patches/ggml/`. If `ggml` is reset or freshly initialized without those patches, reapply them from the NanoVoice directory:
 
 ```bash
-cd src/tts/InflectNanoTTS
+cd src/tts/NanoVoice
 git -C ggml apply ../patches/ggml/*.patch
 ```
 
@@ -55,6 +55,9 @@ INFLECT_PROFILE_VOCODER_OPS=0
 INFLECT_ACOUSTIC_SKIP_POSTNET=0
 ENABLE_TTS_BENCHMARK=0
 ```
+
+The `INFLECT_*` flags are read by NanoVoice under these names. They tune its
+Inflect V1 code; V2 shares the vocoder part.
 
 `ENABLE_TTS_BENCHMARK=1` adds a TEST button to the TTS screen that times the
 installed voices and prints a report over serial.

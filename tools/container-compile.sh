@@ -25,7 +25,7 @@ if [[ "$EXTENDED" != "0" && ! -d "$ROOT/extended" ]]; then
 fi
 
 COMMON=(-std=c++20 -Wall -Wextra -Werror -pedantic-errors -fsyntax-only -include "$ROOT/src/sys/arduino_esp32_compat.h" -I"$STUBS" -I"$ROOT/src" -I"$ROOT")
-append_inflect_define() {
+append_tts_define() {
   local name="$1"
   local default_value="$2"
   local value="${!name:-$default_value}"
@@ -36,7 +36,7 @@ append_inflect_define() {
   COMMON+=("-D$name=$value")
   printf -v "$3" '%s' "$value"
 }
-append_inflect_int_define() {
+append_tts_int_define() {
   local name="$1"
   local default_value="$2"
   local value="${!name:-$default_value}"
@@ -47,7 +47,7 @@ append_inflect_int_define() {
   COMMON+=("-D$name=$value")
   printf -v "$3" '%s' "$value"
 }
-append_inflect_nonnegative_int_define() {
+append_tts_nonnegative_int_define() {
   local name="$1"
   local default_value="$2"
   local value="${!name:-$default_value}"
@@ -58,7 +58,7 @@ append_inflect_nonnegative_int_define() {
   COMMON+=("-D$name=$value")
   printf -v "$3" '%s' "$value"
 }
-append_inflect_symbol_define() {
+append_tts_symbol_define() {
   local name="$1"
   local default_value="$2"
   local allowed="$3"
@@ -80,21 +80,19 @@ append_inflect_symbol_define() {
 COMMON+=("-DENABLE_TTS=$TTS_APPS")
 COMMON+=("-DENABLE_EXTENDED=$EXTENDED")
 if [[ "$TTS_APPS" != "0" ]]; then
-  COMMON+=(-DLOW_MEMORY_DEVICE -include "$ROOT/src/tts/ggml_config_arduino.h" -I"$ROOT/src/tts/InflectNanoTTS/src" -I"$ROOT/src/tts/InflectNanoTTS/ggml/include" -I"$ROOT/src/tts/InflectNanoTTS/ggml/src" -I"$ROOT/src/tts/InflectNanoTTS/ggml/src/ggml-cpu")
-  append_inflect_define INFLECT_USE_ESP_DSP_CONTIG 0 INFLECT_DSP_CONTIG
-  append_inflect_define INFLECT_USE_ESP_DSP_STRIDED 1 INFLECT_DSP_STRIDED
-  append_inflect_define INFLECT_USE_RESBLOCK_IM2COL 1 INFLECT_RESBLOCK_IM2COL
-  append_inflect_symbol_define INFLECT_VOCODER_BACKEND neural "neural griffin_lim" INFLECT_BACKEND
-  append_inflect_nonnegative_int_define INFLECT_GRIFFIN_LIM_ITERS 8 INFLECT_GL_ITERS
-  append_inflect_define INFLECT_PROFILE_ACOUSTIC_OPS 0 INFLECT_ACOUSTIC_PROFILE
-  append_inflect_define INFLECT_PROFILE_VOCODER_OPS 0 INFLECT_VOCODER_PROFILE
-  append_inflect_define INFLECT_PROFILE_VOCODER_DETAIL 0 INFLECT_VOCODER_DETAIL
-  append_inflect_define INFLECT_ACOUSTIC_SKIP_POSTNET 0 INFLECT_SKIP_POSTNET
-  append_inflect_define ENABLE_TTS_BENCHMARK 0 TTS_BENCHMARK
-  printf '[container-compile] TTS enabled: low_memory=1 esp_dsp_contig=%s esp_dsp_strided=%s resblock_im2col=%s backend=%s griffin_lim_iters=%s\n' \
+  COMMON+=(-DLOW_MEMORY_DEVICE -include "$ROOT/src/tts/ggml_config_arduino.h" -I"$ROOT/src/tts/NanoVoice/src" -I"$ROOT/src/tts/NanoVoice/ggml/include" -I"$ROOT/src/tts/NanoVoice/ggml/src" -I"$ROOT/src/tts/NanoVoice/ggml/src/ggml-cpu")
+  append_tts_define INFLECT_USE_ESP_DSP_CONTIG 0 INFLECT_DSP_CONTIG
+  append_tts_define INFLECT_USE_ESP_DSP_STRIDED 1 INFLECT_DSP_STRIDED
+  append_tts_symbol_define INFLECT_VOCODER_BACKEND neural "neural griffin_lim" INFLECT_BACKEND
+  append_tts_nonnegative_int_define INFLECT_GRIFFIN_LIM_ITERS 8 INFLECT_GL_ITERS
+  append_tts_define INFLECT_PROFILE_ACOUSTIC_OPS 0 INFLECT_ACOUSTIC_PROFILE
+  append_tts_define INFLECT_PROFILE_VOCODER_OPS 0 INFLECT_VOCODER_PROFILE
+  append_tts_define INFLECT_PROFILE_VOCODER_DETAIL 0 INFLECT_VOCODER_DETAIL
+  append_tts_define INFLECT_ACOUSTIC_SKIP_POSTNET 0 INFLECT_SKIP_POSTNET
+  append_tts_define ENABLE_TTS_BENCHMARK 0 TTS_BENCHMARK
+  printf '[container-compile] TTS enabled: low_memory=1 esp_dsp_contig=%s esp_dsp_strided=%s backend=%s griffin_lim_iters=%s\n' \
     "$INFLECT_DSP_CONTIG" \
     "$INFLECT_DSP_STRIDED" \
-    "$INFLECT_RESBLOCK_IM2COL" \
     "$INFLECT_BACKEND" \
     "$INFLECT_GL_ITERS"
   printf '[container-compile] TTS profiling: acoustic=%s vocoder=%s acoustic_skip_postnet=%s benchmark=%s\n' \
@@ -262,30 +260,30 @@ if [[ "$TTS_APPS" != "0" ]]; then
     "$ROOT/src/tts/inflect_tts_wrapper.cpp" \
     "$ROOT/src/tts/tts_benchmark.cpp" \
     "$ROOT/src/tts/tts_ggml_psram_buffer.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/atom_model.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/atom_frontend.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/atom_synthesizer.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/atom_dsp.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/atom_dsp_fast.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/atom_dsp_kernels.c" \
-    "$ROOT/src/tts/InflectNanoTTS/src/chotu_model.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/chotu_synthesizer.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/synthesizer.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/griffin_lim_vocoder.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/model_loader.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/acoustic_model.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/vocoder_model.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/text_frontend.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/v2_symbols.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/v2_frontend.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/v2_model.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/sano_frontend.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/ruleset_lexicon.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/sano_model.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/sano_dsp.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/model_discovery.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/sano_conv.cpp" \
-    "$ROOT/src/tts/InflectNanoTTS/src/sano_piper_decoder.cpp")
+    "$ROOT/src/tts/NanoVoice/src/atom_model.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/atom_frontend.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/atom_synthesizer.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/atom_dsp.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/atom_dsp_fast.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/atom_dsp_kernels.c" \
+    "$ROOT/src/tts/NanoVoice/src/chotu_model.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/chotu_synthesizer.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/synthesizer.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/griffin_lim_vocoder.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/model_loader.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/acoustic_model.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/vocoder_model.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/text_frontend.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/v2_symbols.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/v2_frontend.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/v2_model.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/sano_frontend.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/ruleset_lexicon.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/sano_model.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/sano_dsp.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/model_discovery.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/sano_conv.cpp" \
+    "$ROOT/src/tts/NanoVoice/src/sano_piper_decoder.cpp")
 fi
 
 if [[ "$EXTENDED" != "0" ]]; then
@@ -304,7 +302,7 @@ g++ "${COMMON[@]}" "$BUILD_DIR/src_ino.cpp"
 # Native numerical/memory regression checks; firmware syntax checks above still
 # use the same container stubs and never require installing the Arduino IDE.
 if [[ "${INFLECT_SANO_TESTS:-0}" == "1" ]]; then
-  SANO_ROOT="$ROOT/src/tts/InflectNanoTTS"
+  SANO_ROOT="$ROOT/src/tts/NanoVoice"
   BUILD_DIR="$BUILD_DIR/sano-tests" LOW_MEMORY_DEVICE=1 \
     bash "$SANO_ROOT/tools/build.sh"
   "$BUILD_DIR/sano-tests/test-sano-pipeline"
