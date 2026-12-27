@@ -12,5 +12,7 @@ bool remoteTextInputActive();
 size_t remoteTextInputCapacity();
 /// Replaces the active draft after rejecting controls and oversized input.
 bool remoteTextInputReplace(const char *text, size_t length);
+/// Returns true once after the owner's draft was replaced and needs a redraw.
+bool remoteTextInputTakeChanged(void *owner);
 
 #endif
