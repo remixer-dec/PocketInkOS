@@ -168,6 +168,11 @@ inline void *heap_caps_realloc(void *p, size_t n, int caps) {
 }
 inline size_t heap_caps_get_free_size(int) { return 256 * 1024; }
 inline size_t heap_caps_get_largest_free_block(int) { return 128 * 1024; }
+inline size_t heap_caps_get_minimum_free_size(int) { return 200 * 1024; }
+using esp_alloc_failed_hook_t = void (*)(size_t size, uint32_t caps, const char *function);
+inline int heap_caps_register_failed_alloc_callback(esp_alloc_failed_hook_t) { return 0; }
+inline int heap_caps_monitor_local_minimum_free_size_start() { return 0; }
+inline int heap_caps_monitor_local_minimum_free_size_stop() { return 0; }
 inline void heap_caps_get_info(multi_heap_info_t *info, int) {
   if (info) {
     info->total_free_bytes = 256 * 1024;

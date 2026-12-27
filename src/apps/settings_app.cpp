@@ -1583,7 +1583,7 @@ bool SettingsApp::handlePowerButton() {
 
 bool SettingsApp::update() {
   bool changed = (page == Page::Input || page == Page::AppInput) &&
-                 inputKeyboard.update();
+                 (inputKeyboard.update() || remoteTextInputTakeChanged(this));
   if (page == Page::Network && networkSettings.update()) {
     changed = true;
   }

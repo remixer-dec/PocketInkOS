@@ -51,7 +51,7 @@ bool ModalService::update() {
   case ActiveModal::FilePicker:
     return filePicker.update();
   case ActiveModal::Keyboard:
-    return keyboard.component.update();
+    return keyboard.component.update() || remoteTextInputTakeChanged(this);
   case ActiveModal::Date:
     return date.component.update();
   case ActiveModal::None:

@@ -9,6 +9,7 @@ struct State {
   void *owner = nullptr;
   char *buffer = nullptr;
   size_t capacity = 0;
+  bool changed = false;
 };
 
 State state;
@@ -43,7 +44,7 @@ bool remoteTextInputRegister(void *owner, char *buffer, size_t capacity) {
     return false;
   }
   Guard guard;
-  state = {owner, buffer, capacity};
+  state = {owner, buffer, capacity, false};
   buffer[capacity - 1U] = '\0';
   return true;
 }
@@ -77,5 +78,15 @@ bool remoteTextInputReplace(const char *text, size_t length) {
     memcpy(state.buffer, text, length);
   }
   state.buffer[length] = '\0';
+  state.changed = true;
+  return true;
+}
+
+bool remoteTextInputTakeChanged(void *owner) {
+  Guard guard;
+  if (owner != state.owner || !state.changed) {
+    return false;
+  }
+  state.changed = false;
   return true;
 }
