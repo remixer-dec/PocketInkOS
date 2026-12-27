@@ -1,5 +1,7 @@
 #include "tts/tts_benchmark.h"
 
+#if ENABLE_TTS_BENCHMARK
+
 #include "atom_model.h"
 #include "inflect-nano.h"
 #include "psram_vector.h"
@@ -381,3 +383,5 @@ void Benchmark::run() {
 }
 
 } // namespace tts
+
+#endif // ENABLE_TTS_BENCHMARK

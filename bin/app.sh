@@ -236,7 +236,8 @@ if [[ "$TTS_APPS" != "0" ]]; then
   append_inflect_flag INFLECT_PROFILE_VOCODER_OPS 0 INFLECT_VOCODER_PROFILE
   append_inflect_flag INFLECT_PROFILE_VOCODER_DETAIL 0 INFLECT_VOCODER_DETAIL
   append_inflect_flag INFLECT_ACOUSTIC_SKIP_POSTNET 0 INFLECT_SKIP_POSTNET
-  log "TTS enabled: low_memory=1 esp_dsp_contig=$INFLECT_DSP_CONTIG esp_dsp_strided=$INFLECT_DSP_STRIDED resblock_im2col=$INFLECT_RESBLOCK_IM2COL backend=$INFLECT_BACKEND griffin_lim_iters=$INFLECT_GL_ITERS profile_acoustic=$INFLECT_ACOUSTIC_PROFILE profile_vocoder=$INFLECT_VOCODER_PROFILE acoustic_skip_postnet=$INFLECT_SKIP_POSTNET"
+  append_inflect_flag ENABLE_TTS_BENCHMARK 0 TTS_BENCHMARK
+  log "TTS enabled: low_memory=1 esp_dsp_contig=$INFLECT_DSP_CONTIG esp_dsp_strided=$INFLECT_DSP_STRIDED resblock_im2col=$INFLECT_RESBLOCK_IM2COL backend=$INFLECT_BACKEND griffin_lim_iters=$INFLECT_GL_ITERS profile_acoustic=$INFLECT_ACOUSTIC_PROFILE profile_vocoder=$INFLECT_VOCODER_PROFILE acoustic_skip_postnet=$INFLECT_SKIP_POSTNET benchmark=$TTS_BENCHMARK"
 else
   log "TTS disabled; set ENABLE_TTS=1 or WITH_TTS=1 to include it"
 fi

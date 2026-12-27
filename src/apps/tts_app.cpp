@@ -196,7 +196,7 @@ bool TtsApp::update() {
     finishSynthesis();
     dirty = true;
   }
-  if (benchmarkShown) {
+  if (tts::kBenchmarkEnabled && benchmarkShown) {
     char line[sizeof(status)];
     benchmark.status(line, sizeof(line));
     if (strcmp(line, status) != 0) {
@@ -233,7 +233,7 @@ bool TtsApp::handleTouch(const TouchPoint &point) {
   if (keyboardOpen) {
     return handleKeyboardTouch(point);
   }
-  if (uiTouchContains(kTestButton, point)) {
+  if (tts::kBenchmarkEnabled && uiTouchContains(kTestButton, point)) {
     press.press(kTestButtonId);
     if (benchmark.running()) {
       benchmark.cancel();
@@ -620,8 +620,10 @@ void TtsApp::drawKeyboard(Adafruit_GFX &gfx) {
 void TtsApp::drawMain(Adafruit_GFX &gfx) {
   gfx.setTextColor(1);
   drawCentered(gfx, "TTS", 8, 2);
-  uiDrawButton(gfx, kTestButton, benchmark.running() ? "STOP" : "TEST",
-               benchmark.running() || press.isPressed(kTestButtonId));
+  if (tts::kBenchmarkEnabled) {
+    uiDrawButton(gfx, kTestButton, benchmark.running() ? "STOP" : "TEST",
+                 benchmark.running() || press.isPressed(kTestButtonId));
+  }
   gfx.setTextSize(1);
   gfx.setCursor(10, 28);
   gfx.print(status);

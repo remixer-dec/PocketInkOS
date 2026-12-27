@@ -53,7 +53,11 @@ INFLECT_GRIFFIN_LIM_ITERS=8
 INFLECT_PROFILE_ACOUSTIC_OPS=0
 INFLECT_PROFILE_VOCODER_OPS=0
 INFLECT_ACOUSTIC_SKIP_POSTNET=0
+ENABLE_TTS_BENCHMARK=0
 ```
+
+`ENABLE_TTS_BENCHMARK=1` adds a TEST button to the TTS screen that times the
+installed voices and prints a report over serial.
 
 The low-memory build always enables resblock im2col, packed quantized dot
 products with cached scales, and the ESP32-S3 S8 SIMD kernel. Set any flag

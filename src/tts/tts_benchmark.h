@@ -8,8 +8,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef ENABLE_TTS_BENCHMARK
+#define ENABLE_TTS_BENCHMARK 0
+#endif
+
 namespace tts {
 
+constexpr bool kBenchmarkEnabled = ENABLE_TTS_BENCHMARK != 0;
+
+#if ENABLE_TTS_BENCHMARK
 // Synthesizes three phrases, on its own task and without playing them, with
 // one Sano voice per architecture (up to 1M parameters) and one voice each of
 // Atom and Chotu. Runs are cold (cached models released first), then hot for
@@ -50,6 +57,16 @@ private:
   void run();
   void setLine(const char *format, ...);
 };
+#else
+// Stand-in that never runs, so the app needs no conditional code.
+class Benchmark {
+public:
+  bool start(const SynthesisOptions &) { return false; }
+  void cancel() {}
+  constexpr bool running() const { return false; }
+  void status(char *, size_t) const {}
+};
+#endif
 
 } // namespace tts
 
