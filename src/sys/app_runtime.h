@@ -192,6 +192,10 @@ typedef void (*AppRestoreContextHandler)(const uint8_t *buffer, size_t length);
 /// Runs one periodic app hook at the currently initialized wake tier.
 typedef PeriodicTaskAction (*AppPeriodicHandler)(
     const PeriodicTaskContext &context);
+/// Optional refinement of a periodic schedule: returns the next local minute
+/// (after localMinute) at which the hook really has work, or -1 for none. It
+/// lets the sleep clock skip main CPU wakes the fixed cadence would waste.
+typedef int64_t (*AppPeriodicNextDueHandler)(int64_t localMinute);
 /// Draws an app-owned lockscreen widget inside the supplied centered bounds.
 typedef void (*AppWidgetDrawHandler)(Adafruit_GFX &gfx, const uint8_t *value,
                                      size_t valueSize, int16_t x, int16_t y,
@@ -219,6 +223,7 @@ struct AppBehavior {
   AppSaveContextHandler onSaveContext = nullptr;
   AppRestoreContextHandler onRestoreContext = nullptr;
   AppPeriodicHandler onPeriodic = nullptr;
+  AppPeriodicNextDueHandler onPeriodicNextDue = nullptr;
   PeriodicTaskSchedule periodic = {};
   AppWidgetDefinition widget = {};
   AppCallback onRelease = nullptr;

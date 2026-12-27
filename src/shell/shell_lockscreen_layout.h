@@ -5,6 +5,7 @@
 #define SHELL_LOCKSCREEN_LAYOUT_H
 
 #include "sys/app_display.h"
+#include "sys/ulp/ulp_clock_shared.h"
 
 /// User-configurable presentation state for the lockscreen/sleep clock.
 struct LockscreenLayoutConfig {
@@ -24,5 +25,9 @@ void drawLockscreenSleepScreen(AppDisplay &display);
 void drawLockscreenClockScreen(AppDisplay &display, const char *timeText,
                                const char *dateText,
                                bool timeEstimated = false);
+/// Describes where and how the two minute digits of timeText are drawn by
+/// drawLockscreenClockScreen, for the ULP clock that redraws them in sleep.
+bool lockscreenClockMinuteDigits(AppDisplay &display, const char *timeText,
+                                 UlpClockDigits &out);
 
 #endif

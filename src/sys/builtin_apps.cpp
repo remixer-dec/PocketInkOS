@@ -254,6 +254,7 @@ const AppDefinition builtInApps[] = {
             .withPeriodic(AlarmApp::onPeriodic, 1,
                           PeriodicWakeLevel::Basic,
                           PeriodicDisplayMode::None)
+            .withPeriodicNextDue(AlarmApp::nextPeriodicMinute)
             .withWidget("Alarm", AlarmApp::drawWidget)
             .withRelease([]() { alarmApp.release(); })
             .build(),

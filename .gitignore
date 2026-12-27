@@ -2,6 +2,7 @@
 build
 .env
 src/secrets_config.h
+src/sys/ulp/ulp_clock_image.h
 src/__autogen_module_*.cpp
 src/__autogen_module_*.c
 

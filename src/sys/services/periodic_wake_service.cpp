@@ -6,8 +6,10 @@
 
 #include "shell/shell_lockscreen_layout.h"
 #include "sys/audio/notification_sound.h"
+#include "sys/drivers/epaper_driver_bsp.h"
 #include "sys/drivers/pcf85063_clock.h"
 #include "sys/drivers/shared_i2c_bus.h"
+#include "sys/drivers/ulp_clock.h"
 #include "sys/pink_periodic_tasks.h"
 #include "sys/services/battery_monitor.h"
 #include "sys/services/connectivity_service.h"
@@ -29,6 +31,9 @@ namespace {
 constexpr uint16_t kWakeCpuMhz = 80;
 constexpr unsigned long kWifiConnectTimeoutMaxMs = 16000;
 constexpr bool kRetainEpdPower = false;
+// The ULP clock runs on the uncalibrated RTC oscillator and only redraws the
+// minute digits, so the main CPU resyncs on every half hour at the latest.
+constexpr int64_t kUlpResyncMinutes = 30;
 
 PeriodicDisplayMode maximumDisplayMode(PeriodicDisplayMode a,
                                        PeriodicDisplayMode b) {
@@ -285,13 +290,83 @@ void PeriodicWakeService::enterSleepClockDeepSleep() {
                          timeFormat, dateFormat);
   wakeTraceSetSleep(WakeTracePhase::ContextStored, 1);
   renderSleepClockScreen(false, timeFormat, dateFormat, timeEstimated);
+  // The ULP clock is armed by the first timer wake, never here: periodic hooks
+  // must refresh the lockscreen content before it is frozen for longer.
   wakeTraceSetSleep(WakeTracePhase::PreparingSleep, 2);
   prepareForPowerTransition();
   enterDeepSleep(wakeIntervalUs(intervalSeconds), kRetainEpdPower);
   rebootDevice();
 }
 
+bool PeriodicWakeService::armUlpClock(ConfigTimeFormat timeFormat,
+                                      int64_t &localUnix,
+                                      uint16_t &wakeSeconds) {
+  const uint16_t updateLimit = ulpClockUpdateLimit();
+  int64_t nowUnix = 0;
+  uint16_t millisIntoSecond = 0;
+  if (updateLimit == 0 ||
+      !deviceClock.snapshotLocalUnixMillis(nowUnix, millisIntoSecond) ||
+      nowUnix < 0) {
+    return false;
+  }
+  const int64_t shownMinute = nowUnix / 60;
+
+  // The main CPU must be back for the first minute anything but the two
+  // minute digits changes: a due task, or the next resync boundary.
+  int64_t wakeMinute =
+      (shownMinute / kUlpResyncMinutes + 1) * kUlpResyncMinutes;
+  PeriodicRetainedSnapshot retained;
+  if (periodicRetainedLoad(retained)) {
+    registerSystemTasks(retained.policy.timeSyncIntervalHours);
+    const int64_t taskMinute =
+        periodicNextRegisteredDueMinute(shownMinute, retained.policy);
+    if (taskMinute >= 0 && taskMinute < wakeMinute) {
+      wakeMinute = taskMinute;
+    }
+    if (retained.policy.minIntervalMinutes != 0 && retained.pinkRegistered &&
+        retained.pinkNextDueMinute >= 0 &&
+        retained.pinkNextDueMinute < wakeMinute) {
+      wakeMinute = retained.pinkNextDueMinute;
+    }
+  }
+  int64_t updates = wakeMinute - shownMinute - 1;
+  if (updates > updateLimit) {
+    updates = updateLimit;
+    wakeMinute = shownMinute + updates + 1;
+  }
+  if (updates < 1) {
+    return false;
+  }
+
+  UlpClockRequest request;
+  char timeText[16];
+  deviceClock.formatTime(timeText, sizeof(timeText), timeFormat);
+  const int32_t msIntoMinute =
+      static_cast<int32_t>(nowUnix % 60) * 1000 + millisIntoSecond;
+  request.shownMinute = static_cast<uint8_t>(shownMinute % 60);
+  request.updates = static_cast<uint16_t>(updates);
+  request.msUntilNextMinute = 60000 - msIntoMinute;
+  request.msUntilMainWake = static_cast<uint32_t>(
+      (wakeMinute - shownMinute) * 60000 - msIntoMinute);
+
+  display.lock();
+  const bool armed =
+      lockscreenClockMinuteDigits(display, timeText, request.digits) &&
+      ulpClockPrepare(request, display.framebufferData(),
+                      display.framebufferSize(), WF_PARTIAL_1IN54_0);
+  display.unlock();
+  if (!armed) {
+    return false;
+  }
+  localUnix = nowUnix;
+  wakeSeconds = static_cast<uint16_t>((request.msUntilMainWake + 999U) / 1000U);
+  return true;
+}
+
 bool PeriodicWakeService::handleTimerWake() {
+  // Collected on every boot so a span cut short by a button is also closed.
+  const UlpClockReport ulpClock =
+      ulpClockTakeReport(deepSleepWokeFromTimer());
   SleepClockSnapshot sleepClock;
   if (!deepSleepWokeFromTimer()) {
     return false;
@@ -301,6 +376,20 @@ bool PeriodicWakeService::handleTimerWake() {
     return false;
   }
   wakeTraceSetContext(true, sleepClock.localUnix);
+  int64_t estimatedWakeUnix =
+      sleepClock.localUnix + sleepClock.wakeIntervalSeconds;
+  if (ulpClock.armed) {
+    if (!ulpClock.frameKnown) {
+      // A failed redraw wakes the main CPU early, in the minute it was for.
+      estimatedWakeUnix =
+          (sleepClock.localUnix / 60 + ulpClock.updatesDone + 1) * 60;
+    }
+    // From here on the context describes the frame the coprocessor left on
+    // the panel, which is what the partial refresh must be seeded with.
+    sleepClock.localUnix += 60LL * ulpClock.updatesDone;
+    sleepClock.previousFrameValid =
+        sleepClock.previousFrameValid && ulpClock.frameKnown;
+  }
 
   setCpuFrequencyMhz(kWakeCpuMhz);
   disableWirelessForSleep();
@@ -311,9 +400,8 @@ bool PeriodicWakeService::handleTimerWake() {
 
   bool clockSet = syncClockFromRtc(sleepClock.utcOffsetSeconds);
   if (!clockSet && sleepClock.clockSet) {
-    deviceClock.restoreLocalUnix(
-        sleepClock.localUnix + sleepClock.wakeIntervalSeconds,
-        sleepClock.utcOffsetSeconds, true);
+    deviceClock.restoreLocalUnix(estimatedWakeUnix,
+                                 sleepClock.utcOffsetSeconds, true);
     clockSet = true;
   }
   if (waitForRtcMinuteChangeIfNeeded()) {
@@ -532,7 +620,11 @@ bool PeriodicWakeService::finishTimerWake(
   if (!deviceClock.snapshotLocalUnix(localUnix)) {
     clockSet = false;
   }
-  const uint16_t intervalSeconds = wakeIntervalSeconds(clockSet, localUnix);
+  uint16_t intervalSeconds = wakeIntervalSeconds(clockSet, localUnix);
+  // Only a lockscreen frame can be continued by the coprocessor.
+  const bool ulpClockArmed =
+      clockSet && !keepPeriodicDisplay &&
+      armUlpClock(sleepClock.timeFormat, localUnix, intervalSeconds);
   sleepClockContextUpdate(clockSet, timeEstimated, localUnix,
                           deviceClock.utcOffsetSeconds(), intervalSeconds,
                           sleepClock.timeFormat, sleepClock.dateFormat,
@@ -540,7 +632,11 @@ bool PeriodicWakeService::finishTimerWake(
   wakeTraceSetSleep(WakeTracePhase::ContextStored, 1);
   wakeTraceSetSleep(WakeTracePhase::PreparingSleep, 2);
   prepareForPowerTransition();
-  enterDeepSleep(wakeIntervalUs(intervalSeconds), kRetainEpdPower);
+  if (ulpClockArmed) {
+    enterUlpClockDeepSleep();
+  } else {
+    enterDeepSleep(wakeIntervalUs(intervalSeconds), kRetainEpdPower);
+  }
   rebootDevice();
   return true;
 }

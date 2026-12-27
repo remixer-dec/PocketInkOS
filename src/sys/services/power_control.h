@@ -19,6 +19,8 @@ void powerOffDevice();
 void emergencyPowerOffDevice();
 /// Enters deep sleep, optionally keeping e-paper powered for display retention.
 void enterDeepSleep(uint64_t timerWakeupUs = 0, bool keepEpdPowerOn = false);
+/// Enters deep sleep with the prepared ULP clock redrawing the minute digits.
+void enterUlpClockDeepSleep();
 /// Reports whether the current boot was caused by a deep-sleep timer wake.
 bool deepSleepWokeFromTimer();
 /// Platform reset reason used by the retained wake trace.

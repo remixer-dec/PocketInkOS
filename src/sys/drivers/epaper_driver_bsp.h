@@ -7,6 +7,9 @@
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 
+/// Partial-refresh waveform (159 bytes); also used by the ULP clock.
+extern unsigned char WF_PARTIAL_1IN54_0[159];
+
 /// Bit values used by the panel's one-bit white/black framebuffer.
 typedef enum {
   DRIVER_COLOR_WHITE = 0xff,

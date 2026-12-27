@@ -423,6 +423,28 @@ AlarmApp::onPeriodic(const PeriodicTaskContext &context) {
   return PeriodicTaskAction::WakeApp;
 }
 
+int64_t AlarmApp::nextPeriodicMinute(int64_t localMinute) {
+  StoredAlarmPeriodicState saved;
+  if (!loadAlarmPeriodicState(saved) || saved.alarmArmed == 0) {
+    return -1;
+  }
+  if (saved.triggerPending != 0) {
+    return localMinute + 1;
+  }
+  const int64_t minutesPerDay = 24 * 60;
+  int64_t minuteOfDay = localMinute % minutesPerDay;
+  if (minuteOfDay < 0) {
+    minuteOfDay += minutesPerDay;
+  }
+  const int64_t alarmMinuteOfDay =
+      static_cast<int64_t>(saved.alarmHour) * 60 + saved.alarmMinute;
+  int64_t delta = alarmMinuteOfDay - minuteOfDay;
+  if (delta <= 0) {
+    delta += minutesPerDay;
+  }
+  return localMinute + delta;
+}
+
 void AlarmApp::drawWidget(Adafruit_GFX &gfx, const uint8_t *value,
                           size_t valueSize, int16_t x, int16_t y,
                           int16_t width, int16_t height) {

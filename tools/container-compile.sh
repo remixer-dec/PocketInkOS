@@ -149,6 +149,7 @@ FILES=( \
   "$ROOT/src/sys/drivers/touch_controller.cpp" \
   "$ROOT/src/sys/drivers/environment_sensors.cpp" \
   "$ROOT/src/sys/drivers/power_hardware.cpp" \
+  "$ROOT/src/sys/drivers/ulp_clock.cpp" \
   "$ROOT/src/sys/drivers/sd_card.cpp" \
   "$ROOT/src/sys/builtin_apps.cpp" \
   "$ROOT/src/netapps/ai_app.cpp" \
@@ -271,6 +272,10 @@ if [[ "$EXTENDED" != "0" ]]; then
     "$ROOT/src/sys/audio/audio.cpp" \
     "$ROOT/src/fs/providers/audio_file_viewer.cpp")
 fi
+
+gcc -std=gnu11 -Wall -Wextra -Werror "$ROOT/tools/ulp-clock-test.c" \
+  -o "$BUILD_DIR/ulp-clock-test"
+"$BUILD_DIR/ulp-clock-test"
 
 for file in "${FILES[@]}"; do
   g++ "${COMMON[@]}" "$file"

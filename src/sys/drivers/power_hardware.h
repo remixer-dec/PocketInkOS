@@ -15,6 +15,10 @@ void powerHardwareReboot();
 void powerHardwareOff();
 /// Enters deep sleep with the configured wake timer and panel power state.
 void powerHardwareEnterDeepSleep(uint64_t timerWakeupUs, bool keepEpdPowerOn);
+/// Enters deep sleep with the e-paper pins handed to the ULP coprocessor.
+/// startCoprocessor runs last, once the pins are in the RTC domain, and
+/// returns the wake timer value.
+void powerHardwareEnterUlpDeepSleep(uint64_t (*startCoprocessor)());
 /// Reports whether deep sleep ended because of the timer.
 bool powerHardwareWokeFromTimer();
 /// Returns the platform reset reason as a stable diagnostic integer.

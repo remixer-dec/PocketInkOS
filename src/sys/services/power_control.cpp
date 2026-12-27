@@ -2,6 +2,7 @@
 
 #include "sys/audio/audio_playback_renderer.h"
 #include "sys/drivers/power_hardware.h"
+#include "sys/drivers/ulp_clock.h"
 
 #if __has_include(<WiFi.h>)
 #include <WiFi.h>
@@ -15,7 +16,11 @@
 #include <esp_wifi.h>
 #endif
 
-void releasePowerHolds() { powerHardwareReleaseHolds(); }
+void releasePowerHolds() {
+  // The coprocessor may be mid-redraw; it must release the panel pins first.
+  ulpClockStop();
+  powerHardwareReleaseHolds();
+}
 
 void prepareWakePowerDefaults() { powerHardwarePrepareWakeDefaults(); }
 
@@ -59,6 +64,12 @@ void enterDeepSleep(uint64_t timerWakeupUs, bool keepEpdPowerOn) {
   AudioPlaybackRenderer::stopActive();
   disableWirelessForSleep();
   powerHardwareEnterDeepSleep(timerWakeupUs, keepEpdPowerOn);
+}
+
+void enterUlpClockDeepSleep() {
+  AudioPlaybackRenderer::stopActive();
+  disableWirelessForSleep();
+  powerHardwareEnterUlpDeepSleep(ulpClockStart);
 }
 
 bool deepSleepWokeFromTimer() { return powerHardwareWokeFromTimer(); }
