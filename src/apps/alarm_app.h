@@ -22,6 +22,8 @@ public:
   bool hasActiveSession() const;
   /// Level-1 periodic hook that decides whether the interactive alarm must wake.
   static PeriodicTaskAction onPeriodic(const PeriodicTaskContext &context);
+  /// Next local minute the periodic hook must run; -1 while no alarm is armed.
+  static int64_t nextPeriodicMinute(int64_t localMinute);
   /// Renders the compact alarm state retained by the periodic hook.
   static void drawWidget(Adafruit_GFX &gfx, const uint8_t *value,
                          size_t valueSize, int16_t x, int16_t y,

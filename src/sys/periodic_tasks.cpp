@@ -152,6 +152,7 @@ struct RegisteredTaskView {
   const char *id = nullptr;
   const PeriodicTaskSchedule *schedule = nullptr;
   AppPeriodicHandler handler = nullptr;
+  AppPeriodicNextDueHandler nextDue = nullptr;
   bool appOwned = false;
 };
 
@@ -177,6 +178,7 @@ bool registeredTaskAt(size_t index, RegisteredTaskView &out) {
   out.id = app->id;
   out.schedule = &app->behavior.periodic;
   out.handler = app->behavior.onPeriodic;
+  out.nextDue = app->behavior.onPeriodicNextDue;
   out.appOwned = true;
   return true;
 }
@@ -253,6 +255,38 @@ int64_t periodicNextDueMinute(int64_t currentMinute, uint16_t intervalMinutes) {
   const int64_t delta = remainder == 0 ? intervalMinutes
                                        : intervalMinutes - remainder;
   return currentMinute + delta;
+}
+
+int64_t periodicNextRegisteredDueMinute(int64_t currentMinute,
+                                        const PeriodicWakePolicy &policy) {
+  int64_t earliest = -1;
+  if (policy.minIntervalMinutes == 0) {
+    return earliest;
+  }
+  const size_t count = registeredTaskCount();
+  for (size_t i = 0; i < count; i++) {
+    RegisteredTaskView task;
+    if (!registeredTaskAt(i, task) || task.handler == nullptr ||
+        task.schedule == nullptr || task.schedule->intervalMinutes == 0) {
+      continue;
+    }
+    const uint16_t interval = periodicEffectiveIntervalMinutes(
+        task.schedule->intervalMinutes, policy.minIntervalMinutes);
+    int64_t due = periodicNextDueMinute(currentMinute, interval);
+    if (task.nextDue != nullptr) {
+      // The hook only runs on its cadence, so round its answer up to it.
+      const int64_t wanted = task.nextDue(currentMinute);
+      if (wanted < 0) {
+        due = -1;
+      } else if (wanted > currentMinute) {
+        due = periodicNextDueMinute(wanted - 1, interval);
+      }
+    }
+    if (due >= 0 && (earliest < 0 || due < earliest)) {
+      earliest = due;
+    }
+  }
+  return earliest;
 }
 
 PeriodicWakePolicy periodicPolicyFromConfig(const SystemConfig &config) {

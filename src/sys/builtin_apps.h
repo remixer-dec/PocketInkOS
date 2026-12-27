@@ -128,6 +128,13 @@ struct BehaviorBuilder {
     return next;
   }
 
+  /// Tells the sleep clock when the periodic hook next has real work.
+  BehaviorBuilder withPeriodicNextDue(AppPeriodicNextDueHandler handler) const {
+    BehaviorBuilder next = *this;
+    next.behavior.onPeriodicNextDue = handler;
+    return next;
+  }
+
   /// Adds an optional lockscreen widget to the app's static definition.
   BehaviorBuilder withWidget(const char *label,
                              AppWidgetDrawHandler draw) const {

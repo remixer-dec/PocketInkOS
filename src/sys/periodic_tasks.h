@@ -58,6 +58,10 @@ bool periodicTaskDueBetweenMinutes(int64_t previousMinute,
                                    uint16_t intervalMinutes);
 /// Returns the first aligned minute strictly after currentMinute.
 int64_t periodicNextDueMinute(int64_t currentMinute, uint16_t intervalMinutes);
+/// Earliest minute after currentMinute at which a registered hook has work,
+/// or -1 when none is scheduled. Used to skip main CPU wakes in between.
+int64_t periodicNextRegisteredDueMinute(int64_t currentMinute,
+                                        const PeriodicWakePolicy &policy);
 /// Builds the low-power wake policy from the active system configuration.
 PeriodicWakePolicy periodicPolicyFromConfig(const SystemConfig &config);
 

@@ -71,8 +71,45 @@ void holdRtcOutput(int pin, int level) {
 #endif
 }
 
-void parkPoweredDownPeripheralPins(bool keepEpdPowerOn) {
-  if (!keepEpdPowerOn) {
+// What happens to the e-paper panel while the main CPU sleeps.
+enum class SleepPanel : uint8_t {
+  /// Power cut, signals floating.
+  Off,
+  /// Power kept so the controller retains its image.
+  Retained,
+  /// Power and signals driven by the ULP coprocessor.
+  Coprocessor,
+};
+
+const int kPanelSignalPins[] = {EPD_CS_PIN, EPD_DC_PIN,  EPD_RST_PIN,
+                                EPD_SCK_PIN, EPD_MOSI_PIN};
+
+/// Moves the panel pins to the RTC domain without holds, so the coprocessor
+/// can drive them and their levels survive deep sleep.
+void handPanelToCoprocessor() {
+#if POCKET_INK_HAS_ESP_SLEEP && POCKET_INK_HAS_RTC_IO
+  const gpio_num_t power = static_cast<gpio_num_t>(EPD_PWR_PIN);
+  rtc_gpio_init(power);
+  rtc_gpio_set_level(power, HIGH);
+  rtc_gpio_set_direction(power, RTC_GPIO_MODE_OUTPUT_ONLY);
+  for (const int pin : kPanelSignalPins) {
+    const gpio_num_t signal = static_cast<gpio_num_t>(pin);
+    rtc_gpio_init(signal);
+    rtc_gpio_set_direction(signal, RTC_GPIO_MODE_DISABLED);
+    rtc_gpio_pullup_dis(signal);
+    rtc_gpio_pulldown_dis(signal);
+  }
+  // Pulled down so the input does not float while the panel is unpowered.
+  const gpio_num_t busy = static_cast<gpio_num_t>(EPD_BUSY_PIN);
+  rtc_gpio_init(busy);
+  rtc_gpio_set_direction(busy, RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pullup_dis(busy);
+  rtc_gpio_pulldown_en(busy);
+#endif
+}
+
+void parkPoweredDownPeripheralPins(SleepPanel panel) {
+  if (panel == SleepPanel::Off) {
     pinMode(EPD_CS_PIN, INPUT);
     pinMode(EPD_DC_PIN, INPUT);
     pinMode(EPD_RST_PIN, INPUT);
@@ -88,12 +125,16 @@ void parkPoweredDownPeripheralPins(bool keepEpdPowerOn) {
   pinMode(SD_MMC_CMD_PIN, INPUT);
 }
 
-void holdSleepRails(bool keepEpdPowerOn) {
-  holdRtcOutput(EPD_PWR_PIN, keepEpdPowerOn ? LOW : HIGH);
+void holdSleepRails(SleepPanel panel) {
+  if (panel == SleepPanel::Coprocessor) {
+    handPanelToCoprocessor();
+  } else {
+    holdRtcOutput(EPD_PWR_PIN, panel == SleepPanel::Retained ? LOW : HIGH);
+  }
   holdRtcOutput(EPD_TP_RST_PIN, LOW);
   holdDigitalOutput(PA_CTRL_PIN, LOW);
   holdDigitalOutput(AUDIO_PWR_PIN, HIGH);
-  parkPoweredDownPeripheralPins(keepEpdPowerOn);
+  parkPoweredDownPeripheralPins(panel);
 #if POCKET_INK_HAS_ESP_SLEEP && POCKET_INK_HAS_GPIO_DRIVER
   gpio_deep_sleep_hold_en();
 #endif
@@ -131,6 +172,11 @@ void powerHardwareReleaseHolds() {
   releaseRtcHold(EPD_PWR_PIN);
   releaseRtcHold(EPD_TP_RST_PIN);
   releaseRtcHold(BAT_CTRL_PIN);
+  // The ULP clock leaves these in the RTC domain, also across a restart.
+  releaseRtcHold(EPD_BUSY_PIN);
+  for (const int pin : kPanelSignalPins) {
+    releaseRtcHold(pin);
+  }
   releaseDigitalHold(EPD_PWR_PIN);
   releaseDigitalHold(EPD_TP_RST_PIN);
   releaseDigitalHold(BAT_CTRL_PIN);
@@ -157,7 +203,7 @@ void powerHardwareKeepLatchOn() {
 void powerHardwareReboot() { ESP.restart(); }
 
 void powerHardwareOff() {
-  holdSleepRails(false);
+  holdSleepRails(SleepPanel::Off);
   releasePowerLatch();
   delay(250);
   startDeepSleepWakeOnPowerButton();
@@ -166,9 +212,20 @@ void powerHardwareOff() {
 void powerHardwareEnterDeepSleep(uint64_t timerWakeupUs,
                                  bool keepEpdPowerOn) {
   powerHardwareKeepLatchOn();
-  holdSleepRails(keepEpdPowerOn);
+  holdSleepRails(keepEpdPowerOn ? SleepPanel::Retained : SleepPanel::Off);
   holdDeepSleepPowerLatch();
   startDeepSleepWakeOnPowerButton(timerWakeupUs);
+}
+
+void powerHardwareEnterUlpDeepSleep(uint64_t (*startCoprocessor)()) {
+  powerHardwareKeepLatchOn();
+  holdSleepRails(SleepPanel::Coprocessor);
+  holdDeepSleepPowerLatch();
+#if POCKET_INK_HAS_ESP_SLEEP
+  // The coprocessor drives RTC GPIOs, so their domain must stay powered.
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+#endif
+  startDeepSleepWakeOnPowerButton(startCoprocessor());
 }
 
 bool powerHardwareWokeFromTimer() {

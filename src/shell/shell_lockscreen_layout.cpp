@@ -95,6 +95,63 @@ bool splitTimePeriod(const char *text, char *time, size_t timeSize,
   return true;
 }
 
+/// Placement of the clock text; shared by drawing and the ULP digit lookup.
+struct ClockTextLayout {
+  char visibleTime[16] = {};
+  const char *period = "";
+  int16_t timeLeft = 0;
+  int16_t timeX = 0;
+  int16_t timeY = 0;
+  uint16_t timeW = 0;
+  uint16_t timeH = 0;
+  int16_t periodX = 0;
+  int16_t periodY = 0;
+  uint16_t periodW = 0;
+  uint16_t periodH = 0;
+};
+
+/// Measures with the built-in font, which the caller must have selected.
+ClockTextLayout measureClockText(AppDisplay &display, const char *timeText) {
+  ClockTextLayout layout;
+  if (!splitTimePeriod(timeText != nullptr ? timeText : "", layout.visibleTime,
+                       sizeof(layout.visibleTime), layout.period)) {
+    layout.visibleTime[0] = '\0';
+  }
+
+  display.setTextSize(kClockTextSize);
+  display.getTextBounds(layout.visibleTime, 0, kClockY, &layout.timeX,
+                        &layout.timeY, &layout.timeW, &layout.timeH);
+  display.setTextSize(kPeriodTextSize);
+  display.getTextBounds(layout.period, 0, 0, &layout.periodX, &layout.periodY,
+                        &layout.periodW, &layout.periodH);
+
+  const int16_t gap = layout.periodW > 0 ? kPeriodGap : 0;
+  const int16_t groupW = static_cast<int16_t>(layout.timeW) + gap +
+                         static_cast<int16_t>(layout.periodW);
+  layout.timeLeft = (EPD_WIDTH - groupW) / 2;
+  return layout;
+}
+
+// Cell and glyph size of the built-in GFX font at text size 1.
+constexpr int16_t kFontCellWidth = 6;
+constexpr uint8_t kFontGlyphWidth = 5;
+constexpr uint8_t kFontGlyphHeight = 7;
+
+/// Captures one built-in font glyph by letting GFX draw it at size 1.
+class GlyphProbe : public Adafruit_GFX {
+public:
+  GlyphProbe() : Adafruit_GFX(ULP_CLOCK_GLYPH_COLUMNS, ULP_CLOCK_GLYPH_ROWS) {}
+
+  void drawPixel(int16_t x, int16_t y, uint16_t color) override {
+    if (color != 0 && x >= 0 && x < ULP_CLOCK_GLYPH_COLUMNS && y >= 0 &&
+        y < ULP_CLOCK_GLYPH_ROWS) {
+      rows[y] |= static_cast<uint8_t>(0x80U >> x);
+    }
+  }
+
+  uint8_t rows[ULP_CLOCK_GLYPH_ROWS] = {};
+};
+
 } // namespace
 
 void lockscreenLayoutConfigReload() {
@@ -129,53 +186,68 @@ void drawLockscreenClockScreen(AppDisplay &display, const char *timeText,
 
   display.setFont();
   display.setTextColor(1);
-  char visibleTime[16];
-  const char *period = "";
-  if (!splitTimePeriod(timeText != nullptr ? timeText : "", visibleTime,
-                       sizeof(visibleTime), period)) {
-    visibleTime[0] = '\0';
-  }
+  const ClockTextLayout layout = measureClockText(display, timeText);
 
   display.setTextSize(kClockTextSize);
-  int16_t timeX;
-  int16_t timeY;
-  uint16_t timeW;
-  uint16_t timeH;
-  display.getTextBounds(visibleTime, 0, kClockY, &timeX, &timeY, &timeW,
-                        &timeH);
-
-  display.setTextSize(kPeriodTextSize);
-  int16_t periodX;
-  int16_t periodY;
-  uint16_t periodW;
-  uint16_t periodH;
-  display.getTextBounds(period, 0, 0, &periodX, &periodY, &periodW, &periodH);
-
-  const int16_t gap = periodW > 0 ? kPeriodGap : 0;
-  const int16_t groupW = static_cast<int16_t>(timeW) + gap +
-                         static_cast<int16_t>(periodW);
-  const int16_t timeLeft = (EPD_WIDTH - groupW) / 2;
-
-  display.setTextSize(kClockTextSize);
-  display.setCursor(timeLeft - timeX, kClockY);
-  display.print(visibleTime);
-  if (periodW > 0) {
-    const int16_t periodLeft =
-        timeLeft + static_cast<int16_t>(timeW) + gap;
-    const int16_t timeBottom = timeY + static_cast<int16_t>(timeH);
+  display.setCursor(layout.timeLeft - layout.timeX, kClockY);
+  display.print(layout.visibleTime);
+  const int16_t timeRight =
+      layout.timeLeft + static_cast<int16_t>(layout.timeW);
+  if (layout.periodW > 0) {
+    const int16_t timeBottom =
+        layout.timeY + static_cast<int16_t>(layout.timeH);
     display.setTextSize(kPeriodTextSize);
-    display.setCursor(periodLeft - periodX,
-                      timeBottom - static_cast<int16_t>(periodH) - periodY);
-    display.print(period);
+    display.setCursor(timeRight + kPeriodGap - layout.periodX,
+                      timeBottom - static_cast<int16_t>(layout.periodH) -
+                          layout.periodY);
+    display.print(layout.period);
   }
-  if (timeEstimated && timeW > 0) {
-    display.drawLine(timeLeft, timeY - 3,
-                     timeLeft + static_cast<int16_t>(timeW) - 1, timeY - 3,
-                     1);
+  if (timeEstimated && layout.timeW > 0) {
+    display.drawLine(layout.timeLeft, layout.timeY - 3, timeRight - 1,
+                     layout.timeY - 3, 1);
   }
   if (lockscreenConfig.showDate) {
     display.setTextSize(1);
     drawCenteredText(display, dateText != nullptr ? dateText : "", 140);
   }
   display.setTextSize(1);
+}
+
+bool lockscreenClockMinuteDigits(AppDisplay &display, const char *timeText,
+                                 UlpClockDigits &out) {
+  out = UlpClockDigits{};
+  display.setFont();
+  const ClockTextLayout layout = measureClockText(display, timeText);
+  display.setTextSize(1);
+
+  // The minute is always the last two characters of the visible time.
+  const size_t length = strlen(layout.visibleTime);
+  if (length < 2 || !isdigit(static_cast<unsigned char>(
+                        layout.visibleTime[length - 2])) ||
+      !isdigit(static_cast<unsigned char>(layout.visibleTime[length - 1]))) {
+    return false;
+  }
+  const int16_t cellWidth = kFontCellWidth * kClockTextSize;
+  const int16_t tensLeft = layout.timeLeft - layout.timeX +
+                           static_cast<int16_t>(length - 2) * cellWidth;
+  if (tensLeft < 0 || tensLeft + 2 * cellWidth > EPD_WIDTH) {
+    return false;
+  }
+
+  out.x[0] = static_cast<uint8_t>(tensLeft);
+  out.x[1] = static_cast<uint8_t>(tensLeft + cellWidth);
+  out.y = static_cast<uint8_t>(kClockY);
+  out.width = kFontGlyphWidth;
+  out.height = kFontGlyphHeight;
+  out.scale = kClockTextSize;
+  out.inverted = display.isInverted() ? 1 : 0;
+  for (uint8_t digit = 0; digit < 10; digit++) {
+    GlyphProbe probe;
+    const char text[2] = {static_cast<char>('0' + digit), '\0'};
+    probe.setTextColor(1);
+    probe.setCursor(0, 0);
+    probe.print(text);
+    memcpy(out.rows[digit], probe.rows, sizeof(out.rows[digit]));
+  }
+  return true;
 }

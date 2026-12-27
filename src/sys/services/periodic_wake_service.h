@@ -59,6 +59,11 @@ private:
   bool finishTimerWake(const SleepClockSnapshot &sleepClock, bool clockSet,
                        int64_t localUnix, bool keepPeriodicDisplay);
   void prepareForPowerTransition();
+  /// Hands the rendered lockscreen to the ULP clock for as many minutes as
+  /// nothing needs the main CPU. On success localUnix and wakeSeconds describe
+  /// the longer sleep; on failure the caller sleeps one minute as usual.
+  bool armUlpClock(ConfigTimeFormat timeFormat, int64_t &localUnix,
+                   uint16_t &wakeSeconds);
 };
 
 #endif

@@ -51,6 +51,7 @@ log "Port:    $PORT"
 log "FQBN:    $FQBN"
 
 "$PROJECT_DIR/tools/generate-secrets-header.sh"
+"$PROJECT_DIR/tools/build-ulp.sh"
 
 cleanup() {
   rm -f "$ALL_MODULES_CPP"
