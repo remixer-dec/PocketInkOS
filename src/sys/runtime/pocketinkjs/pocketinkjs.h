@@ -6638,7 +6638,8 @@ struct Token {
 // where that is a division, judging by what stands before it.
 inline bool skipRegex(const char *source, uint32_t &at, uint32_t end) {
   auto part = [source](uint32_t i) {
-    return isWordCharacter(static_cast<uint8_t>(source[i])) || source[i] == '$';
+    const uint8_t c = static_cast<uint8_t>(source[i]);
+    return isWordCharacter(c) || c == '$' || c >= 0x80U;
   };
   uint32_t before = at - 1U;
   while (before > 0 && static_cast<uint8_t>(source[before - 1U]) <= ' ')
@@ -6997,12 +6998,14 @@ public:
   }
 
   static bool isIdentifierStart(char c) {
-    return c == '_' || c == '$' || (c >= 'a' && c <= 'z') ||
-           (c >= 'A' && c <= 'Z') || c == '#'; // Private member
+    return (isIdentifierPart(c) && (c < '0' || c > '9')) ||
+           c == '#'; // Private member
   }
+  // Any byte outside ASCII counts as a letter. `char` may be unsigned.
   static bool isIdentifierPart(char c) {
     return c == '_' || c == '$' || (c >= 'a' && c <= 'z') ||
-           (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+           (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           static_cast<uint8_t>(c) >= 0x80U;
   }
 
 private:
@@ -10146,16 +10149,19 @@ inline Parser::Flow Parser::declaration(bool execute, bool consumeEnd) {
     advance();
     Value value = runtime_.undefined();
     const bool initialized = accept(detail::TokenType::Assign);
+    const Runtime::NameRef name{source_ + nameToken.start,
+                                static_cast<uint16_t>(nameToken.length),
+                                sourceOffset_};
     if (initialized) {
+      // `var a = a === undefined ? 1 : a` reads its own variable.
+      if (execute && variable)
+        runtime_.defineVariable(name, nullptr);
       value = assignment(execute).value;
     } else if (constant) {
       syntax(ErrorCode{74});
       return {FlowKind::Normal, runtime_.undefined()};
     }
     if (execute && runtime_.error_.message[0] == '\0') {
-      const Runtime::NameRef name{source_ + nameToken.start,
-                                  static_cast<uint16_t>(nameToken.length),
-                                  sourceOffset_};
       if (variable)
         runtime_.defineVariable(name, initialized ? &value : nullptr);
       else
@@ -12770,6 +12776,8 @@ inline Value Runtime::callBuiltin(detail::BuiltinFunction function,
                          ErrorCode{105}))
       return undefined();
     const size_t oldLength = arrayLength(receiver);
+    if (argc == 0) // An empty array has no storage to write to.
+      return number(static_cast<double>(oldLength));
     if (!reserveCollection(receiver, oldLength + argc))
       return undefined();
     detail::CollectionPayload *owner = collection(receiver);

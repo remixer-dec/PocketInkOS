@@ -341,6 +341,41 @@ const others = [1 <= 1, 2 >= 1, 1 < 2, "2" > 1, null >= 0, "a" <= "b", "b" >= "b
   f.text("others", "true,true,true,true,true,true,true,true");
 }
 
+void unshiftWithoutArguments() {
+  Fixture f;
+  f.eval(R"JS(
+const list = []
+const lengths = [list.unshift(), list.unshift.apply(list, []), list.unshift(1), list.unshift()].join()
+)JS");
+  f.text("lengths", "0,0,1,1");
+}
+
+void varReadsItselfInInitializer() {
+  Fixture f;
+  f.eval(R"JS(
+var w = 9
+function missing() { var a = a === undefined ? 100 : a; return a }
+function shadowing() { var w = w === undefined ? 100 : w; return w }
+function parameter(w) { var w = w === undefined ? 100 : w; return w }
+function captured() { var w = w === undefined ? 100 : w; return () => w }
+const results = [missing(), shadowing(), parameter(5), parameter(), captured()(), w].join()
+)JS");
+  f.text("results", "100,100,5,100,100,9");
+}
+
+void namesOutsideAscii() {
+  Fixture f;
+  f.eval(R"JS(
+const o = {ɵa: 1}, é = 8
+o.ɵb = 5
+class Ä { #ö = 4; get() { return this.#ö } }
+const half = () => { const q = é/2; return "a/b" + q }
+const {ɵa} = o
+const names = [ɵa, o["ɵb"], new Ä().get(), é/2/1, half()].join()
+)JS");
+  f.text("names", "1,5,4,4,a/b4");
+}
+
 void promiseFields() {
   PocketInkJS::Options options;
   options.maxSteps = 100000000;
@@ -2237,6 +2272,9 @@ int main() {
   hoisting();
   hoistingFromSkippedBodies();
   comparisonsWithNaN();
+  unshiftWithoutArguments();
+  varReadsItselfInInitializer();
+  namesOutsideAscii();
   promiseFields();
   stringGrowthMovesCursors();
   prototypes();
